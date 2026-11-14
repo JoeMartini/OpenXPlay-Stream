@@ -7,6 +7,9 @@ import { QUEUE_LATENCY_BUDGET_MS } from './math';
 
 export const playbackModes: readonly PlaybackMode[] = ['SMART', 'QUALITY', 'SPEED'];
 export function playbackMode(value: string | null | undefined): PlaybackMode {
+  // [local PoC patch — not upstream] 默认回到 SMART：QUALITY 的 lateBudget 1000ms + 150ms 抖动缓冲
+  // 让点击后的间隔感明显（实测显示延迟 24ms 但端到端差 300~600ms）。SMART 延迟最低，
+  // 配合放宽的 maxDecodeQueue（见下）来避免"一拥塞就丢帧等关键帧"的断链。
   return playbackModes.includes(value as PlaybackMode) ? value as PlaybackMode : 'SMART';
 }
 /** SMART is the protocol default and stays off the wire, so a default receiver also works with older relays. */
@@ -28,7 +31,9 @@ export interface PlaybackParameters {
 export const playbackParameters: Readonly<Record<PlaybackMode, Readonly<PlaybackParameters>>> = {
   // Newest decoded frame only, with the shortest decode queue.
   SPEED: { minDepth: 0, maxDepth: 0, lateBudgetMs: 50, maxDecodeQueue: 2, paced: false },
-  SMART: { minDepth: 1, maxDepth: 2, lateBudgetMs: QUEUE_LATENCY_BUDGET_MS, maxDecodeQueue: 3, paced: false },
+  // [local PoC patch — not upstream] maxDecodeQueue 3 → 16：队列超过 3 帧就判"必须等关键帧"，
+  // 直接丢弃并打断 H.264 参考链，弱客户端上等于每点一次卡一次。放宽后由解码器吸收突发，链路不断。
+  SMART: { minDepth: 1, maxDepth: 2, lateBudgetMs: QUEUE_LATENCY_BUDGET_MS, maxDecodeQueue: 16, paced: false },
   // Three decoded frames spare hardware decoder buffers; a second of encoded frames counts as far behind.
   QUALITY: { minDepth: 3, maxDepth: 3, lateBudgetMs: 1000, maxDecodeQueue: 60, paced: true },
 };

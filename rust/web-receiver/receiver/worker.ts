@@ -8,6 +8,8 @@ import { BinaryKind, GAP, KEYFRAME, decodeBinary, encodeBinary, encodeTouch } fr
 import { parseMessage, type Hello, type JsonMessage, type PlaybackMode, type VideoFormat, type Stats } from '../protocol/json';
 import { clockSample, dropPolicy, latencyMs, nowUs, renderQueuePolicy, videoRect, pictureSource } from '../shared/math';
 import { SmartDepth, paceDue, playbackMode, playbackParameters, type MediaTime } from '../shared/playback';
+// [local PoC patch] 展示节流
+import { Presenter } from '../shared/pacing';
 import { emptyVideoHold, holdingVideo, sameVideoFormat, videoHold, type HoldEvent } from './video-hold';
 import type { AudioDebug, AudioBufferDebug, PageCommand, WorkerNotice } from './messages';
 import { audioCodecs, aacConfig, type AudioDecoderInstance } from '../shared/audio-codecs';
@@ -25,6 +27,8 @@ let playing = false, fit: 'fit' | 'fill' = 'fit';
 let ready = false, active = false, retry = 0, reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 let decoder: VideoDecoder | null = null, format: VideoFormat | null = null, config: VideoDecoderConfig | null = null;
 let generation = 0, waiting = true, sessionId: string | null = null, sequence = 0;
+/** [local PoC patch] 是否已经收到过任何视频帧：没收到过就谈不上"卡住"，不该去要关键帧。 */
+let framesSeen = 0;
 let frames: { frame: VideoFrame; relayUs: bigint }[] = [], renderPending = false, queueDepth = 1;
 type RenderDropReason = 'renderSupersededFrames' | 'renderLateFrames' | 'renderResetFrames' | 'renderInactiveFrames';
 let renderDrops: Record<RenderDropReason, number> = { renderSupersededFrames: 0, renderLateFrames: 0, renderResetFrames: 0, renderInactiveFrames: 0 };
@@ -67,6 +71,24 @@ let mic: { stream: number; request: MicFormat; token: number } | null = null, mi
 function stopMic(): void {
   mic = null; micPort?.close(); micPort = null;
   notice({ type: 'mic', stream: 0, request: null, token: ++micToken });
+}
+/**
+ * [local PoC patch — not upstream] `isConfigSupported({codec:'opus'})` 在 iOS Safari 上返回 true，
+ * 但真正 `configure()` 会抛错；那时解码器的 error 回调会把音频流整个拆掉，用户只会看到
+ * 声音提示闪一下然后彻底静音。所以按"能不能真的 configure 成功"来判定，而不是信探测结果。
+ * 同步执行（configure 是同步抛错的），失败就把探测解码器关掉。
+ */
+function opusUsable(): boolean {
+  const ctor = audioCodecs.AudioDecoder;
+  if (!ctor) return false;
+  let probe: InstanceType<typeof ctor> | null = null;
+  try {
+    probe = new ctor({ output(chunk: AudioData) { try { chunk.close(); } catch { } }, error() { } });
+    probe.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+    const ok = probe.state === 'configured';
+    return ok;
+  } catch { return false; }
+  finally { try { probe?.close(); } catch { } }
 }
 let audioActive = false;
 // The page offers "Tap for sound" only while a stream actually has audio to play.
@@ -114,8 +136,8 @@ function audioFormat(stream: number, format: AudioFormat | null): void {
   syncAudioActive();
   // Media is buffered by the phone (CarPlay asks for up to 1 s); speech and calls stay low-latency.
   audioPort?.postMessage({ type: 'format', stream, run: entry.run, rate: format.sampleRate, channels: format.channels,
-    maxTargetMs: format.role === 'MEDIA' ? 1000 : 300 });
-  if (format.codec === 'AAC_LC' && audioCodecs.AudioDecoder) {
+    maxTargetMs: format.role === 'MEDIA' ? 1400 : 300 });   // [local PoC patch] 媒体缓冲上限 1.0→1.4s
+  if ((format.codec === 'AAC_LC' || format.codec === 'OPUS') && audioCodecs.AudioDecoder) {
     try {
       entry.decoder = new audioCodecs.AudioDecoder({
         output(data) {
@@ -133,8 +155,12 @@ function audioFormat(stream: number, format: AudioFormat | null): void {
         },
         error() { if (audioStreams.get(stream) === entry) audioFormat(stream, null); },
       });
-      entry.decoder.configure({ codec: 'mp4a.40.2', sampleRate: format.sampleRate, numberOfChannels: format.channels,
-        description: format.config ? Uint8Array.from(atob(format.config), c => c.charCodeAt(0)) : aacConfig.description });
+      if (format.codec === 'OPUS') {
+        entry.decoder.configure({ codec: 'opus', sampleRate: format.sampleRate, numberOfChannels: format.channels });
+      } else {
+        entry.decoder.configure({ codec: 'mp4a.40.2', sampleRate: format.sampleRate, numberOfChannels: format.channels,
+          description: format.config ? Uint8Array.from(atob(format.config), c => c.charCodeAt(0)) : aacConfig.description });
+      }
     } catch { audioFormat(stream, null); }
   }
 }
@@ -179,9 +205,31 @@ function setPlayback(next: PlaybackMode): void {
 function send(value: JsonMessage): void {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value));
 }
-function keyframe(): void {
+// [local PoC patch — not upstream] 关键帧请求节流从 250ms 提到 1000ms。原来解码队列一满就每 250ms
+// 向 iPhone 要一次 IDR，IDR 本身是大帧又加剧拥塞，形成正反馈（实测 8 次点击触发 6 次请求）。
+export const TAP_KEY_SUPPRESS_DEFAULT_MS = 1200;
+let tapKeySuppressMs = TAP_KEY_SUPPRESS_DEFAULT_MS, tapKeysSuppressed = 0;
+function keyframe(force = false): void {
   const now = performance.now();
-  if (ready && visible && now - lastKeyRequest >= 250) { lastKeyRequest = now; send({ type: 'keyframe', screen: SCREEN }); }
+  // [local PoC patch — option C] 点击后的 1.2s 内，除非解码器真的需要关键帧（waiting），否则不主动要 IDR：
+  // 手机此时正在拉起 App、根本没在出帧，强制 IDR 只会让它花 100–300KB + 中位 440ms 去重编码，
+  // 反而把"第一帧"推得更晚。实测 98% 的关键帧请求（170/174）落在触摸 ±2s 内。
+  if (!force && !waiting && tapKeySuppressMs > 0 && now - lastFlushAt < tapKeySuppressMs) { tapKeysSuppressed++; return; }
+  if (ready && visible && now - lastKeyRequest >= 1000) { lastKeyRequest = now; send({ type: 'keyframe', screen: SCREEN }); }
+}
+/** [local PoC patch] 只有真的卡住（超过 stallMs 没有渲染出新帧）才主动要关键帧。
+ *  900ms 是为窄链路设的；健康 5G 上静止画面本来就不出帧，900ms 会把"没画面"误判成"卡住"，
+ *  白白让手机花 ~440ms 重编码一次 IDR。部署可调：localStorage['oxp.stallMs']。 */
+let stallRequestMs = 1500;
+const STALL_REQUEST_MS = 900;
+function requestIfStalled(): void {
+  const now = performance.now();
+  // [local PoC patch — not upstream] 一帧都没收到过（会话还没起来 / 正在配对的沉默期）时，
+  // `waiting` 初值就是 true，会让这个定时器每跳都向 iPhone 要一次 IDR —— 实测配对期间
+  // 每秒一条 keyframe 日志，纯属无效请求。没有帧到达就根本没有"卡住"可言。
+  if (framesSeen === 0) return;
+  if (!waiting && !held.length && !pending.size) return;
+  if (now - lastRenderAt >= stallRequestMs) keyframe();
 }
 let hold = emptyVideoHold, holdTimer: ReturnType<typeof setTimeout> | undefined;
 function updateHold(event: HoldEvent): void {
@@ -228,8 +276,15 @@ function startDecoder(): void {
         decodeMs = Number(now - meta.submittedUs) / 1000;
         decodeSamples.push(decodeMs);
         decodedLatencyMs = latencyMs(now, meta.relayUs, offsetUs);
-        const next = renderQueuePolicy(frames, { frame, relayUs: meta.relayUs }, queueDepth, late);
+        // [local PoC patch] 节流启用时要允许几帧同时排队（摊开成簇到达的帧），且不按 late 丢弃
+        let next = presenter
+          ? renderQueuePolicy(frames, { frame, relayUs: meta.relayUs }, Math.max(queueDepth, 6), () => false)
+          : renderQueuePolicy(frames, { frame, relayUs: meta.relayUs }, queueDepth, late);
         next.skipped.forEach(discard);
+        // [local PoC patch] 最新帧优先：新帧一到就把还没上屏的旧帧全丢掉，屏幕上永远只有最新状态
+        if (latestOnly) {
+          while (next.frames.length > 1) { discard(next.frames.shift()!); staleDropped++; }
+        }
         frames = next.frames;
         if (params.paced) pump();
         scheduleRender();
@@ -242,16 +297,27 @@ function startDecoder(): void {
     updateHold('interrupt'); clearDecoder(); notice({ type: 'status', text: `Decoder unavailable: ${String(e)}` }); keyframe();
   }
 }
-function recover(): void { updateHold('interrupt'); clearDecoder(); startDecoder(); keyframe(); }
+function recover(): void { updateHold('interrupt'); clearDecoder(); startDecoder(); keyframe(true); }
 function backlogMs(): number {
   return newestPtsUs === null || !frames.length ? 0 : (newestPtsUs - frames[0].frame.timestamp) / 1000;
 }
 function render(): void {
   renderPending = false;
   // A render stall can make the queued frame late while it waits; show its successor instead.
-  if (frames.length > 1 && late(frames[0])) discard(frames.shift()!);
+  // [local PoC patch] 节流期间"排队等待"会被 late() 判成迟到 → 把等在网格上的帧全丢掉。
+  // 节流启用时不做这层丢弃，交给 Presenter 的 catchUp 兜底。
+  // [local PoC patch] 最新帧优先：出帧时若排着多帧，只用最新的那帧（老的直接丢，不再"按顺序慢慢演"）
+  if (latestOnly && frames.length > 1) {
+    while (frames.length > 1) { discard(frames.shift()!); staleDropped++; }
+  }
+  if (!presenter && frames.length > 1 && late(frames[0])) discard(frames.shift()!);
   const now = performance.now();
-  if (params.paced && frames.length && !paceDue(now, presented, frames[0].frame.timestamp, backlogMs())) { scheduleRender(); return; }
+  // [local PoC patch] 展示节流优先于 QUALITY 的 paceDue：按 iPhone pts 网格把成簇到达的帧摊开
+  if (presenter && frames.length) {
+    const pts = frames[0].frame.timestamp;
+    const target = presenter.target(now, pts);
+    if (target - now > 2) { scheduleAt(target - now); return; }
+  } else if (params.paced && frames.length && !paceDue(now, presented, frames[0].frame.timestamp, backlogMs())) { scheduleRender(); return; }
   const item = frames.shift();
   if (!item) return;
   try {
@@ -260,17 +326,189 @@ function render(): void {
     const r = videoRect(canvas.width, canvas.height, crop.width, crop.height, fit);
     context.fillStyle = '#000'; context.fillRect(0, 0, canvas.width, canvas.height);
     context.drawImage(item.frame, crop.x, crop.y, crop.width, crop.height, r.x, r.y, r.width, r.height);
+    fillCorners(r);   // [local PoC patch] CarPlay 自带的四角圆角：用内侧颜色补掉缺角
     presented = { at: now, ptsUs: item.frame.timestamp };
+    if (lastFlushAt && tapLatency.firstDrawMs === null) tapLatency.firstDrawMs = Math.round(now - lastFlushAt);
+    if (lastFlushAt && now - lastFlushAt <= TAP_HOLD_MAX_MS) sampleDiff(item.frame);   // 只在遮罩期间做差分（且默认关）
     const resumed = hold.deadline !== null;
     updateHold('frame');
     if (restartSession === null && (!playing || resumed)) { playing = true; notice({ type: 'playing' }); }
     sessionRendered = true; rendered++; renderedLatencyMs = latencyMs(nowUs(), item.relayUs, offsetUs);
+    lastRenderAt = now;   // [local PoC patch] 有画面真正上屏，卡住计时归零
     if (renderedLatencyMs !== null) renderSamples.push(renderedLatencyMs);
+    // [local PoC patch] 实测延迟与出帧间隔：节流开关与否都记录，便于 A/B
+    {
+      const drawnPts = item.frame.timestamp;
+      const arrivedAt = arrivalByPts.get(drawnPts);
+      if (arrivedAt !== undefined) {
+        presentLatencyMs.push(now - arrivedAt);
+        if (presentLatencyMs.length > 300) presentLatencyMs.splice(0, 150);
+        arrivalByPts.delete(drawnPts);
+      }
+      if (lastDrawAt) { drawGapsMs.push(Math.round(now - lastDrawAt)); if (drawGapsMs.length > 300) drawGapsMs.splice(0, 150); }
+      lastDrawAt = now;
+      presenter?.noteDraw(now, drawnPts);
+    }
   } finally {
     item.frame.close();
     if (params.paced) pump();
     if (frames.length) scheduleRender();
   }
+}
+// [local PoC patch] 按需在指定毫秒后再次尝试出帧（节流用）
+// [local PoC patch] 取缩略图并算差分比例（只在遮罩期间调用，成本可忽略）
+
+/**
+ * [local PoC patch — not upstream] CarPlay 自己会把屏幕四角画成圆角，圆角外侧是一圈浅色的
+ * 缺口/高光边；车机窗口还有一层自己的圆角、半径通常更大更钝，两层并存时特别难看。
+ * 做法：把 CarPlay 那四个缺角用「圆角内侧的颜色」补平（就是用户要的效果），只留下外层窗口的圆角。
+ *
+ * 两处实测教训（都是踩过的坑，别再改回去）：
+ *  1) 半径不能猜：弧上离角落最近的像素约 13.5px、沿两条边切到 31px ⇒ 真实半径 ≈ 32px
+ *     = 画面短边的 4.2%。按 3.3% 猜会在弧线处留一圈亮边（"填了但不完整"）。
+ *  2) 不要用"自拷贝拉伸"去填：源块会取到附近的高光/亮部，补出来的角变成一道亮弧，比原来更丑。
+ *     改成取「紧贴补填环内侧」的一小块平均色，纯色填充，接缝自然。
+ */
+let cornerRadiusPct = 4.2;   // 实测：CarPlay 748×480/540 下圆角半径约为短边的 4.2%
+/** 四个角各自的补填色（每 500ms 采样一次，采样是同步读回，绝不能每帧做）。 */
+let cornerColors: [number, number, number][] | null = null;
+let cornerColorsAt = 0;
+function cornerFillColors(ctx: OffscreenCanvasRenderingContext2D, rect: { x: number; y: number; width: number; height: number }, radius: number): [number, number, number][] {
+  const inner = Math.max(1, Math.round(radius * 0.85));
+  const probes: [number, number][] = [
+    [rect.x + inner + 2, rect.y + inner + 2],
+    [rect.x + rect.width - inner - 6, rect.y + inner + 2],
+    [rect.x + inner + 2, rect.y + rect.height - inner - 6],
+    [rect.x + rect.width - inner - 6, rect.y + rect.height - inner - 6],
+  ];
+  const out: [number, number, number][] = [];
+  for (const [px, py] of probes) {
+    const x = Math.min(Math.max(0, Math.round(px)), Math.max(0, ctx.canvas.width - 4));
+    const y = Math.min(Math.max(0, Math.round(py)), Math.max(0, ctx.canvas.height - 4));
+    const data = ctx.getImageData(x, y, 4, 4).data;
+    let r = 0, g = 0, b = 0;
+    for (let i = 0; i < data.length; i += 4) { r += data[i]; g += data[i + 1]; b += data[i + 2]; }
+    const n = data.length / 4;
+    out.push([Math.round(r / n), Math.round(g / n), Math.round(b / n)]);
+  }
+  return out;
+}
+function fillCorners(rect: { x: number; y: number; width: number; height: number }): void {
+  const ctx = context;
+  if (!ctx || cornerRadiusPct <= 0) return;
+  // 这是纯视觉修饰：任何异常都不许影响主渲染路径（出帧比好看重要），出错就整体关掉。
+  try {
+    const short = Math.min(rect.width, rect.height);
+    const radius = Math.max(2, Math.round((short * cornerRadiusPct) / 100));
+    if (radius * 2 >= short) return;
+    const over = Math.max(2, Math.round(radius * 0.25));
+    const square = radius + over;
+    const inner = Math.max(1, Math.round(radius * 0.85));
+    const now = performance.now();
+    if (!cornerColors || now - cornerColorsAt > 500) { cornerColors = cornerFillColors(ctx, rect, radius); cornerColorsAt = now; }
+    const X = rect.x, Y = rect.y, Wd = rect.width, Ht = rect.height;
+    const spots = [
+      { x: X, y: Y, cx: X + radius, cy: Y + radius },
+      { x: X + Wd - square, y: Y, cx: X + Wd - radius, cy: Y + radius },
+      { x: X, y: Y + Ht - square, cx: X + radius, cy: Y + Ht - radius },
+      { x: X + Wd - square, y: Y + Ht - square, cx: X + Wd - radius, cy: Y + Ht - radius },
+    ];
+    for (let i = 0; i < spots.length; i++) {
+      const c = spots[i], color = cornerColors[i] ?? cornerColors[0];
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(c.x, c.y, square, square);
+      ctx.arc(c.cx, c.cy, inner, 0, Math.PI * 2);   // 方形减去这个圆 = 要补的缺角环
+      ctx.clip('evenodd');
+      ctx.fillStyle = `rgb(${color[0]},${color[1]},${color[2]})`;
+      ctx.fillRect(c.x, c.y, square, square);
+      ctx.restore();
+    }
+  } catch { cornerRadiusPct = 0; }
+}
+let tapDiffEnabled = false;   // 默认关：每帧 getImageData 会强制 GPU→CPU 同步，弱车机上足以拖慢触摸上报
+let lastDiffSampleAt = 0;
+function sampleDiff(frame: VideoFrame): void {
+  if (!tapDiffEnabled) return;
+  const t = performance.now();
+  if (t - lastDiffSampleAt < 40) return;   // 限频：每帧 getImageData 会强制 GPU→CPU 同步，车机 WebView 上很贵
+  lastDiffSampleAt = t;
+  try {
+    diffCanvas ??= new OffscreenCanvas(DIFF_W, DIFF_H);
+    diffCtx ??= diffCanvas.getContext('2d', { willReadFrequently: true });
+    if (!diffCtx) return;
+    diffCtx.drawImage(frame, 0, 0, DIFF_W, DIFF_H);
+    const now = diffCtx.getImageData(0, 0, DIFF_W, DIFF_H).data;
+    const ratio = (a: Uint8ClampedArray, b: Uint8ClampedArray) => {
+      let changed = 0;
+      for (let i = 0; i < a.length; i += 4) {
+        if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > DIFF_PIXEL) changed++;
+      }
+      return changed / (DIFF_W * DIFF_H);
+    };
+    baselineThumb ??= new Uint8ClampedArray(now);          // 点击后的第一帧作为基线
+    // 转场开始 = 相对"点击时刻的画面"整屏变了（App 拉起多是渐变，逐帧比会低估）
+    if (!sawTransition && ratio(baselineThumb, now) >= TRANSITION_DIFF) {
+      sawTransition = true;
+      transitionAtMs = lastFlushAt ? Math.round(performance.now() - lastFlushAt) : 0;
+      baselineThumb = new Uint8ClampedArray(now);          // 转场期间重新取基线，避免把整段动画算成"还在变"
+    }
+    if (prevThumb) {
+      lastDiffRatio = ratio(prevThumb, now);               // 逐帧差分 → 判断画面是否还在动
+      staticRun = lastDiffRatio < DIFF_STATIC_RATIO ? staticRun + 1 : 0;
+    }
+    prevThumb = now;
+  } catch { /* 诊断用途 */ }
+}
+
+// [local PoC patch] 自动判定点击遮罩该盖多久：等到画面不再变化（或到上限）就通知主线程收起
+function watchTapSettle(fromAt: number): void {
+  if (settleTimer !== null) { clearInterval(settleTimer); settleTimer = null; }
+  let holdNotified = false;
+  settleTimer = setInterval(() => {
+    const heldFor = performance.now() - (lastFlushAt ?? 0);
+    if (!holdNotified && !sawTransition && heldFor >= 1200) { holdNotified = true; notice({ type: 'tapWaiting', ms: Math.round(heldFor) }); }
+    const now = performance.now(), elapsed = now - fromAt;
+    let done = false, settled = false;
+    if (elapsed >= SETTLE_MAX_MS) { done = true; settled = false; }
+    // ① 帧到达静默（目的界面完全静止）
+    // 静默判定要求已收到 ≥3 帧：转场期间帧很稀疏（实测 7–16fps，间隔 p90 235ms），只看一两帧容易提前收起
+    else if (tapLatency.frames >= 3 && elapsed >= SETTLE_MIN_MS && now - lastArrivalAt >= SETTLE_GAP_MS) { done = true; settled = true; }
+    // ② 内容差分变小并连续两帧（目的界面自己在动，但转场已经结束）
+    else if (tapLatency.frames >= 2 && elapsed >= SETTLE_MIN_MS && staticRun >= 2) { done = true; settled = true; }
+    if (!done) return;
+    if (settleTimer !== null) { clearInterval(settleTimer); settleTimer = null; }
+    tapLatency.settleMs = Math.round(elapsed);
+    tapLatency.transitionMs = sawTransition ? transitionAtMs : null;
+    tapLatency.settleReason = elapsed >= SETTLE_MAX_MS ? 'cap'
+      : (!sawTransition ? (elapsed >= TAP_NOOP_MS ? 'no-op' : 'hold-timeout')
+      : (staticRun >= 2 ? 'content-static' : 'arrival-quiet'));
+    notice({ type: 'tapSettled', ms: Math.round(elapsed), settled });
+  }, 60);
+}
+
+// [local PoC patch] 节流诊断快照（percentile 用上游已有的实现，先排序再取）
+function pacingPercentile(values: number[], fraction: number): number | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  return percentile(sorted, fraction) ?? null;
+}
+function pacingDiagnostics() {
+  return {
+    enabled: presenter !== null,
+    delayMs: presenter?.delayMs ?? 0,
+    lateRatio: presenter?.lateRatio ?? 0,
+    presentLatencyP50Ms: pacingPercentile(presentLatencyMs, 0.5),
+    presentLatencyP90Ms: pacingPercentile(presentLatencyMs, 0.9),
+    drawGapP50Ms: pacingPercentile(drawGapsMs, 0.5),
+    drawGapsMs: drawGapsMs.slice(-60),
+    presentLatencyMs: presentLatencyMs.slice(-60),
+  };
+}
+function scheduleAt(ms: number): void {
+  if (renderPending) return;
+  renderPending = true;
+  setTimeout(render, Math.max(1, Math.min(120, Math.round(ms))));
 }
 function scheduleRender(): void {
   if (renderPending) return;
@@ -366,12 +604,16 @@ function pendingCount(): number {
   return count;
 }
 function decodePressure(): number { return (decoder?.decodeQueueSize ?? 0) + held.length; }
+// [local PoC patch — not upstream] 最近一次真正渲染出画面的时刻，供"真卡住"判定使用
+let lastRenderAt = performance.now();
 /** Returns false when the frame was dropped instead; the decoder then waits for a key frame. */
 function submit(item: Encoded): boolean {
   if (!decoder || decoder.state !== 'configured') { dropped++; return false; }
   // At most eight small metadata entries; no video payload or pixel copies here.
   // Bound metadata independently of decodeQueueSize, which excludes decoder-internal frames.
-  if (pendingCount() >= 8) { dropped++; waiting = true; keyframe(); return false; }
+  // [local PoC patch — not upstream] 拥塞时只丢帧并置 waiting，不再每次都要关键帧；
+  // 由 requestIfStalled() 在真的卡住时才发一次请求。
+  if (pendingCount() >= 8) { dropped++; waiting = true; return false; }
   if (!pending.size) progressAt = performance.now();
   const values = pending.get(item.timestamp) ?? [];
   values.push({ submittedUs: nowUs(), relayUs: item.relayUs }); pending.set(item.timestamp, values);
@@ -393,11 +635,72 @@ function pump(): void {
     if (!submit(held.shift()!)) { dropped += held.length; held = []; }
   }
 }
+// [local PoC patch — not upstream] 诊断：视频帧到达间隔环形缓冲。
+// "动画像幻灯片"要先分清是"帧数不够"还是"节奏忽快忽慢"——1 秒平均 fps 分不出来，间隔能分出来。
+const arrivalGapsMs: number[] = [];
+const arrivalBytes: number[] = [];
+// [local PoC patch] 带时间戳的到达日志：便于按"点击时刻"切出动画窗口做精确统计
+const arrivalLog: { t: number; gap: number; bytes: number; pts: number }[] = [];
+// [local PoC patch] 展示节流：到达时刻按 pts 索引，用于量"到达→上屏"的实际延迟
+let presenter: Presenter | null = null;
+// [local PoC patch] 最新帧优先：点击/转场时优先保证"到动作完成的总时长"，丢掉中间过时帧
+let latestOnly = false;
+let staleDropped = 0;
+// [local PoC patch] 点击→首帧到达/上屏 的实测延迟（flush 命令即"点击"时刻，同一进程时钟）
+let lastFlushAt = 0;
+// [local PoC patch] 自动判定遮罩时长：点击后画面停止变化（连续 SETTLE_GAP_MS 无新帧）即视为转场结束
+let settleTimer: ReturnType<typeof setInterval> | null = null;
+const SETTLE_GAP_MS = 300, SETTLE_MIN_MS = 500, SETTLE_MAX_MS = 4000;
+// [local PoC patch] 点击后手机"沉默"不等于"没切换"：拉起 App 往往先静默数秒才发第一帧转场帧。
+// 所以沉默期一律继续等（上限 TAP_HOLD_MAX_MS），只有"帧在到但画面没变"才认定为空点击。
+const TAP_HOLD_MAX_MS = 6000;
+const TAP_NOOP_MS = 700;
+// [local PoC patch] 关键修正：点击后手机常常先"沉默"一段（正在拉起 App），真正的转场帧之后才来。
+// 所以必须先"看到转场真的开始了"（画面出现大幅变化）才允许收起遮罩，否则遮罩会盖在空气上。
+// 阈值取低一些：误判成"有转场"只会让遮罩多盖一会儿（有 settle+上限兜底），
+// 漏判会让遮罩盖在空气上——用户实测抱怨的正是后者，所以宁可敏感。
+const TRANSITION_DIFF = 0.14;      // 相对点击时刻画面变化比例，超过即视为转场开始
+const NO_TRANSITION_MS = 1200;     // 到点还没有任何大幅变化 → 认定这次点击没有引发画面变化
+// [local PoC patch] 内容差分：遮罩期间对每帧取 64×36 缩略图做像素差分，
+// 用"画面变化幅度"判断转场有没有结束 —— 光看"帧到没到"在目的界面自己在动时会误判。
+const DIFF_W = 64, DIFF_H = 36, DIFF_PIXEL = 24, DIFF_STATIC_RATIO = 0.12;
+let diffCanvas: OffscreenCanvas | null = null, diffCtx: OffscreenCanvasRenderingContext2D | null = null;
+let prevThumb: Uint8ClampedArray | null = null;
+let baselineThumb: Uint8ClampedArray | null = null;   // 点击时刻的画面，用来判断"整屏换了没有"
+let staticRun = 0, lastDiffRatio: number | null = null;
+let sawTransition = false, transitionAtMs = 0;
+let tapLatency: { firstArrivalMs: number | null; firstDrawMs: number | null; frames: number; settleMs?: number; settleReason?: string; transitionMs?: number | null } = { firstArrivalMs: null, firstDrawMs: null, frames: 0 };
+const arrivalByPts = new Map<number, number>();
+const presentLatencyMs: number[] = [];
+const drawGapsMs: number[] = [];
+let lastDrawAt = 0;
+let lastArrivalAt = 0;
 function media(data: ArrayBuffer): void {
   const { header, payload } = decodeBinary(new Uint8Array(data));
   if (ready && header.kind === BinaryKind.Audio) { audioPacket(header.stream, payload, header.ptsUs); return; }
   if (!ready || header.kind !== BinaryKind.Video || header.stream !== SCREEN) return;
   videoReceived++;
+  framesSeen++;
+  const arrivedAt = performance.now();
+  const gapSinceLast = lastArrivalAt ? arrivedAt - lastArrivalAt : 0;
+  if (lastArrivalAt) { arrivalGapsMs.push(Math.round(gapSinceLast)); if (arrivalGapsMs.length > 240) arrivalGapsMs.splice(0, 120); }
+  lastArrivalAt = arrivedAt;
+  // 差分关闭时的转场判据：点击后先静默 ≥300ms、随后帧重新出现 ⇒ 视为转场已经开始
+  if (lastFlushAt && !sawTransition && tapLatency.frames > 0 && gapSinceLast >= SETTLE_GAP_MS) {
+    sawTransition = true;
+    transitionAtMs = Math.round(arrivedAt - lastFlushAt);
+  }
+  arrivalBytes.push(payload.length); if (arrivalBytes.length > 240) arrivalBytes.splice(0, 120);
+  // pts = iPhone 打在屏流头里的帧时间（µs）。它的差分告诉我们"手机到底跳了哪些帧"。
+  if (lastFlushAt && tapLatency.frames === 0) tapLatency.firstArrivalMs = Math.round(arrivedAt - lastFlushAt);
+  tapLatency.frames++;
+  const ptsNum = Number(header.ptsUs);
+  arrivalLog.push({ t: Math.round(arrivedAt), gap: arrivalGapsMs.length ? arrivalGapsMs[arrivalGapsMs.length - 1] : 0, bytes: payload.length, pts: ptsNum });
+  if (Number.isSafeInteger(ptsNum) && ptsNum > 0) {
+    arrivalByPts.set(ptsNum, arrivedAt);
+    if (arrivalByPts.size > 600) { const first = arrivalByPts.keys().next(); if (!first.done) arrivalByPts.delete(first.value); }
+  }
+  if (arrivalLog.length > 400) arrivalLog.splice(0, 200);
   if (!active || !visible) { dropped++; return; }
   const timestamp = Number(header.ptsUs);
   if (mode === 'SMART' && Number.isSafeInteger(timestamp)) smart.arrival(performance.now(), timestamp);
@@ -461,13 +764,52 @@ scope.onmessage = (event: MessageEvent<PageCommand>) => {
     case 'fullscreen-exit': if (ready) send(message); break;
     case 'audio-probe':
       void (async () => {
-        let aac = false;
+        let aac = false, opus = false;
         try { aac = !!(await audioCodecs.AudioDecoder?.isConfigSupported(aacConfig))?.supported; } catch { }
-        notice({ type: 'audio-support', aac });
+        // [local PoC patch — 音频转码] 中继可以把 LPCM 转成 Opus（1657 kbps → ~96 kbps）；
+        // 先问浏览器支不支持，支持才在 hello 里声明 OPUS，否则保持 PCM 直通。
+        // 注意：`isConfigSupported` 会撒谎（iOS Safari 对 opus 返回 true，但真 configure 时抛错），
+        // 所以这里再做一次"真的建得起来吗"的探测，避免声明了 OPUS 之后解码器立刻错误、
+        // 音频流被拆掉，用户只看到提示一闪而过然后彻底没声。
+        try { opus = !!(await audioCodecs.AudioDecoder?.isConfigSupported({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 }))?.supported; } catch { }
+        if (opus) opus = opusUsable();
+        notice({ type: 'audio-support', aac, opus });
       })(); break;
     case 'audio-port':
       audioPort = message.port;
       audioPort.onmessage = ({ data }) => { if (data.type === 'audio-stats') { audioBufferedMs = data.bufferedMs; audioUnderruns = data.underruns; audioBuffers = data.streams; } }; break;
+    // [local PoC patch] 最新帧优先开关
+    case 'audioFade':
+      audioPort?.postMessage({ type: 'fade', ms: Number(message.ms) || 0 });
+      break;
+    case 'cornerFill': cornerRadiusPct = Math.min(12, Math.max(0, Number(message.percent) || 0)); break;
+    case 'tapDiff':
+      tapDiffEnabled = !!message.enabled;
+      break;
+    case 'latestOnly':
+      latestOnly = !!message.enabled;
+      break;
+    // [local PoC patch] 点击瞬间清空积压，让下一帧立刻上屏
+    case 'stallMs':
+      stallRequestMs = Math.max(300, message.ms ?? 1500);
+      break;
+    case 'tapKeySuppress':
+      tapKeySuppressMs = Math.max(0, message.ms ?? TAP_KEY_SUPPRESS_DEFAULT_MS);
+      break;
+    case 'flush':
+      if (frames.length > 1) { while (frames.length > 1) { discard(frames.shift()!); staleDropped++; } }
+      presenter?.reset();
+      lastFlushAt = performance.now();
+      tapLatency = { firstArrivalMs: null, firstDrawMs: null, frames: 0 };
+      prevThumb = null; baselineThumb = null; staticRun = 0; lastDiffRatio = null; sawTransition = false; transitionAtMs = 0;
+      watchTapSettle(lastFlushAt);
+      break;
+    // [local PoC patch] 展示节流开关（默认由主线程按 deployFlag 下发）
+    case 'pacing':
+      if (message.enabled) { presenter = new Presenter({ delayMs: message.delayMs ?? 90 }); }
+      else presenter = null;
+      presentLatencyMs.length = 0; drawGapsMs.length = 0; lastDrawAt = 0; arrivalByPts.clear();
+      break;
     case 'mic-detach': micPort?.close(); micPort = null; break;
     case 'mic-port': {
       if (!mic || message.token !== mic.token) { message.port.close(); break; }
@@ -526,6 +868,8 @@ function resetMetrics(): void {
   maxDecodeQueue = decoder?.decodeQueueSize ?? 0; decoderErrors = 0; decoderResets = 0;
   decodeSamples = []; renderSamples = []; previousRendered = rendered; previousDropped = dropped + skipped;
 }
+// [local PoC patch — not upstream] 每秒检查一次是否真的卡住，卡住才要关键帧（替代原来"一拥塞就要"）
+setInterval(requestIfStalled, 500);
 const statsTimer = setInterval(() => {
   if (!ready) { resetMetrics(); return; }
   const t0 = nowUs();
@@ -549,5 +893,8 @@ const statsTimer = setInterval(() => {
   renderDrops = { renderSupersededFrames: 0, renderLateFrames: 0, renderResetFrames: 0, renderInactiveFrames: 0 };
   resetMetrics(); pageMetrics = {};
   if (active && sessionId !== null && sessionRendered) stats.session = sessionId; else delete stats.session;
-  send(stats); notice({ type: 'stats', stats, skipped, renderQueue: Math.max(0, frames.length - 1), queueDepth, playback: mode, audio, audioBuffers });
+  // [local PoC patch] 附带最近 60 个帧到达间隔（ms），供诊断帧率节奏
+  send(stats); notice({ type: 'stats', stats, skipped, renderQueue: Math.max(0, frames.length - 1), queueDepth, playback: mode, audio, audioBuffers,
+    frameGapsMs: arrivalGapsMs.slice(-60), frameBytes: arrivalBytes.slice(-60), arrivalLog: arrivalLog.slice(-240),
+    pacingDiagnostics: pacingDiagnostics(), latestOnly, tapLatency, staleDropped, lastDiffRatio, tapKeysSuppressed });
 }, 1000);

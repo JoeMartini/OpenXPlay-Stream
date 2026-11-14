@@ -42,7 +42,9 @@ it('names and explains every mode in both languages', () => {
 });
 it('keeps the documented parameters for each mode', () => {
   expect(playbackParameters.SPEED).toEqual({ minDepth: 0, maxDepth: 0, lateBudgetMs: 50, maxDecodeQueue: 2, paced: false });
-  expect(playbackParameters.SMART).toEqual({ minDepth: 1, maxDepth: 2, lateBudgetMs: 80, maxDecodeQueue: 3, paced: false });
+  // [local PoC patch — not upstream] maxDecodeQueue 3 → 16：队列超过 3 帧就判"必须等关键帧"、
+  // 丢弃并打断 H.264 参考链，弱客户端上等于每点一次卡一次。
+  expect(playbackParameters.SMART).toEqual({ minDepth: 1, maxDepth: 2, lateBudgetMs: 80, maxDecodeQueue: 16, paced: false });
   expect(playbackParameters.QUALITY).toEqual({ minDepth: 3, maxDepth: 3, lateBudgetMs: 1000, maxDecodeQueue: 60, paced: true });
   expect(QUALITY_BUFFER_MS).toBe(150);
 });

@@ -5,6 +5,15 @@
 use oxp_core::model::*;
 use std::collections::{BTreeMap, VecDeque};
 const MAX_QUEUED_US: i64 = 1_500_000;
+/// [local PoC patch — not upstream] 部署端可放宽音频队列（µs）。未设 = 上游 1.5s。
+/// 车机链路抖动大，音频比视频重要：放宽后音乐能扛过拥塞窗口恢复期。
+fn max_queued_us() -> i64 {
+    std::env::var("OXP_AUDIO_QUEUE_US")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| (500_000..=10_000_000).contains(v))
+        .unwrap_or(MAX_QUEUED_US)
+}
 
 #[derive(Default)]
 pub(crate) struct AudioQueue {
@@ -73,8 +82,8 @@ impl AudioQueue {
         self.duration_us += duration;
         // CarPlay buffered media allows 1 s of latency and arrives in Wi-Fi batches; 0.5 s dropped a quarter of it.
         while self.packets.front().is_some_and(|(p, _, _)| {
-            self.duration_us > MAX_QUEUED_US
-                || pts.saturating_sub(p.pts_us).saturating_add(duration) > MAX_QUEUED_US
+            self.duration_us > max_queued_us()
+                || pts.saturating_sub(p.pts_us).saturating_add(duration) > max_queued_us()
         }) {
             self.duration_us -= self.packets.pop_front().unwrap().1;
             self.dropped += 1;

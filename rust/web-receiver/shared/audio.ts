@@ -88,6 +88,9 @@ export class JitterBuffer {
   private accepting = true;
   private elapsedMs = 0;
   private quietSinceMs = 0;
+  // [local PoC patch] 拼接/重开时做 2ms 淡入淡出，避免 PCM 断点处的"噼啪/爆破音"。
+  private fadeRemaining = 0;
+  private readonly fadeFrames: number;
   // Longest recent gap between arrivals on the playback clock (media only); shrinks with each quiet period.
   private pushedAtMs: number | null = null;
   private peakGapMs = 0;
@@ -95,10 +98,14 @@ export class JitterBuffer {
    * [maxTargetMs] bounds the adaptive target. Speech keeps the low-latency 20 ms creep up to 300 ms; a
    * larger bound (buffered media) also covers the observed arrival gap at once.
    */
-  constructor(readonly rate: number, readonly channels: number, readonly maxTargetMs = 300) {
+  constructor(readonly rate: number, readonly channels: number, readonly maxTargetMs = 300, fadeMs = 0) {
+    // [local PoC patch — not upstream] 媒体流（maxTargetMs > 300）直接从 250ms 起步，
+    // 不用靠"先欠载再爬升"去摸到足够的缓冲；欠载时一次加 100ms，安静期每秒退得慢一些。
+    if (maxTargetMs > 300) this.targetMs = 250;
     // Media also holds one more batch above the target (see trim), so its storage covers target + 1.2 s.
     this.capacity = Math.ceil(rate * (maxTargetMs > 300 ? (maxTargetMs + 1200) / 1000 : 0.5));
     this.planes = Array.from({ length: channels }, () => new Float32Array(this.capacity));
+    this.fadeFrames = Math.max(0, Math.round(rate * fadeMs / 1000));
   }
   get bufferedMs(): number { return this.frames / this.rate * 1000; }
   // Suppress terminal starvation while a decoder flush can still deliver its final samples.
@@ -108,6 +115,7 @@ export class JitterBuffer {
   private trim(): void {
     // A Wi-Fi batch lands on top of the target; trimming it at target + 200 ms discarded music every batch.
     const excess = Math.max(0, this.frames - Math.floor(this.rate * (this.targetMs + 200 + this.gapCover(1)) / 1000));
+    if (excess > 0 && this.fadeFrames) this.fadeRemaining = this.fadeFrames;   // 丢掉的样本会造成硬切 → 淡入掩盖
     this.head = (this.head + excess) % this.capacity; this.frames -= excess;
   }
   push(planes: Float32Array[]): void {
@@ -119,6 +127,7 @@ export class JitterBuffer {
     this.pushedAtMs = this.elapsedMs;
     const count = Math.min(planes[0].length, this.capacity), start = planes[0].length - count;
     const excess = Math.max(0, this.frames + count - this.capacity);
+    if (excess > 0 && this.fadeFrames) this.fadeRemaining = this.fadeFrames;
     this.head = (this.head + excess) % this.capacity; this.frames -= excess;
     let tail = (this.head + this.frames) % this.capacity;
     for (let i = start; i < planes[0].length; i++) {
@@ -133,24 +142,26 @@ export class JitterBuffer {
     this.elapsedMs += output[0].length / this.rate * 1000;
     if (!this.ended && this.elapsedMs - this.quietSinceMs >= 10000) {
       this.peakGapMs *= 0.75;
-      this.targetMs = Math.max(80, this.targetMs - 10, Math.min(this.maxTargetMs, this.gapCover(1.1)));
+      this.targetMs = Math.max(this.maxTargetMs > 300 ? 250 : 80, this.targetMs - (this.maxTargetMs > 300 ? 20 : 10), Math.min(this.maxTargetMs, this.gapCover(1.1)));
       this.quietSinceMs = this.elapsedMs; this.trim();
     }
-    if (!this.playing && (this.bufferedMs >= this.targetMs || (this.ended && this.frames > 0))) this.playing = true;
+    if (!this.playing && (this.bufferedMs >= this.targetMs || (this.ended && this.frames > 0))) { this.playing = true; if (this.fadeFrames) this.fadeRemaining = this.fadeFrames; }
     if (!this.playing) return;
     for (let i = 0; i < output[0].length; i++) {
       if (!this.frames) {
         this.playing = false;
         if (!this.ended) {
           // Bursty Wi-Fi delivers in batches; cover the observed gap at once instead of creeping up.
-          this.underruns++; this.targetMs = Math.min(this.maxTargetMs, Math.max(this.targetMs + 20, this.gapCover(1.25)));
+          this.underruns++; this.targetMs = Math.min(this.maxTargetMs, Math.max(this.targetMs + (this.maxTargetMs > 300 ? 100 : 20), this.gapCover(1.25)));
           this.quietSinceMs = this.elapsedMs;
         }
         return;
       }
-      for (let c = 0; c < output.length; c++) output[c][i] += this.planes[Math.min(c, this.channels - 1)][this.head];
+      const gain = this.fadeRemaining > 0 ? 1 - this.fadeRemaining / this.fadeFrames : 1;
+      for (let c = 0; c < output.length; c++) output[c][i] += this.planes[Math.min(c, this.channels - 1)][this.head] * gain;
       if (++this.head === this.capacity) this.head = 0;
       this.frames--;
+      if (this.fadeRemaining > 0) this.fadeRemaining--;
     }
   }
 }

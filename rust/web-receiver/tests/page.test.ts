@@ -120,6 +120,11 @@ beforeEach(() => {
   vi.resetModules(); vi.useFakeTimers(); vi.setSystemTime(0);
   vi.spyOn(performance, 'now').mockImplementation(() => Date.now());
   nodes = new Map(); saved = new Map(); viewport = { width: 912, height: 540 }; insets = { top: 2, right: 4, bottom: 6, left: 8 };
+  // [local PoC patch — not upstream] 本部署默认把上报几何钉成固定的车机几何（oxp.fixedGeometry）。
+  // 这些用例验证的是上游"按客户端真实屏幕/DPR/安全区上报"的实现，所以显式关掉钉死。
+  saved.set('oxp.fixedGeometry', 'false');
+  // 同理：本部署默认关全屏，这些用例验证的是"开启全屏"时的既有交互语义。
+  saved.set('oxp.fullscreen', 'true');
   const store = { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => { saved.set(key, value); }, removeItem: (key: string) => { saved.delete(key); } };
   vi.stubGlobal('localStorage', store); vi.stubGlobal('sessionStorage', store);
   page = Object.assign(new Events(), {

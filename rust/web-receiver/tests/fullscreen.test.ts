@@ -4,7 +4,9 @@
 
 import { it, expect } from 'vitest';
 import { FullscreenIntent, FullscreenExitHistory, autoRestoreFullscreen } from '../receiver/fullscreen';
-const storage = () => ({ getItem: () => null, setItem: () => {}, removeItem: () => {} });
+// [local PoC patch — not upstream] 本部署把 oxp.fullscreen 默认改成关；
+// 这些用例验证的是"全屏开启"时的既有语义，因此 stub 返回 'true'。
+const storage = () => ({ getItem: (key: string) => (key === 'oxp.fullscreen' ? 'true' : null), setItem: () => {}, removeItem: () => {} });
 it('requests on mouse down and consumes the release even after failure', () => {
   const intent = new FullscreenIntent(true, storage);
   intent.changed(true); expect(intent.changed(false)).toBe(true);

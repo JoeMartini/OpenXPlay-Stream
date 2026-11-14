@@ -141,6 +141,10 @@ it('probes AAC using ASC and decodes in the worker with transferred planar PCM',
   command({ type: 'audio-probe' }); await Promise.resolve(); await Promise.resolve();
   expect(AudioDecoder.isConfigSupported).toHaveBeenCalledWith({ codec: 'mp4a.40.2', sampleRate: 48000,
     numberOfChannels: 2, description: new Uint8Array([0x11, 0x90]) });
+  // [local PoC patch] 音频探测阶段现在会额外构造一个"能不能真的 configure opus"的探针解码器并关闭它
+  // （isConfigSupported 会撒谎，iOS Safari 上必须实建一次）。探针的 close 与流的 close 共用同一个 spy，
+  // 所以这里清一次计数，后面只看音频流自己的关闭次数。
+  close.mockClear();
   const socket = init(); socket.open(); await welcome(socket);
   command({ type: 'hello', hello: { ...vector('hello'), audio: ['AAC_LC'] } });
   const port = { postMessage: vi.fn(), onmessage: null }; command({ type: 'audio-port', port });
@@ -506,10 +510,16 @@ it('Speed shows only the newest decoded frame and drops deltas beyond a decode q
   expect(older.close).toHaveBeenCalledOnce();
   await vi.advanceTimersByTimeAsync(20);
   expect(context.drawImage).toHaveBeenCalledTimes(1); expect(context.drawImage.mock.calls[0][0]).toBe(newer);
-  // Key frame requests are limited to one per 250 ms.
+  // [local PoC patch — not upstream] 拥塞丢帧不再立刻要关键帧（原来每 250ms 一次会让 IDR 大帧
+  // 加剧拥塞，形成正反馈）。现在只有真的卡住（>900ms 没有新帧上屏）才由定时器发一次请求。
   await vi.advanceTimersByTimeAsync(300); socket.sent = []; decoder.decodeQueueSize = 3;
   video(socket, false, 33_333n);
-  expect(decoded()).toEqual([0, 16_667]); expect(socket.json()).toContainEqual({ type: 'keyframe', screen: 0 });
+  expect(decoded()).toEqual([0, 16_667]); expect(socket.json()).not.toContainEqual({ type: 'keyframe', screen: 0 });
+  // [local PoC patch] 部署档位把 stall 阈值从 900ms 提到 1500ms（静止画面不该被当"卡住"），
+  // 所以这里要多推进到超过 1500ms；注意巡检定时器是 500ms 一跳（worker.ts 的 setInterval），
+  // 推进量必须跨过下一跳，否则永远等不到那次检查（1600 会刚好错过）。
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(socket.json()).toContainEqual({ type: 'keyframe', screen: 0 });
   // A repeated hello switches to Smart, which accepts a queue of three after the next key frame.
   command({ type: 'hello', hello: vector('hello') });
   video(socket, true, 50_000n); video(socket, false, 66_667n);

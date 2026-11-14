@@ -15,7 +15,10 @@ export class FullscreenIntent {
   private last?: DisplayInfo;
   constructor(private readonly available: boolean, private readonly storage: () => Store) {
     this.intent = available;
-    try { this.intent = available && storage().getItem('oxp.fullscreen') !== 'false'; this.restore = storage().getItem('oxp.fullscreenRestore') !== 'false'; } catch { }
+    // [local PoC patch — not upstream] 默认不进全屏：车机/网页浏览器的全屏会吃掉地址栏与工具条，
+    // 且退出全屏后页面一直提示 "Tap to return to full screen"。默认改为关闭，用户可在设置里手动打开
+    // （写入 localStorage oxp.fullscreen=true 即恢复上游的默认开启行为）。
+    try { this.intent = available && storage().getItem('oxp.fullscreen') === 'true'; this.restore = storage().getItem('oxp.fullscreenRestore') !== 'false'; } catch { }
   }
   get pending(): boolean { return this.available && this.intent && this.restore && !this.active && !this.failed; }
   get state(): 'fullscreenUnavailable' | 'enabled' | 'off' { return !this.available || (this.intent && this.failed) ? 'fullscreenUnavailable' : this.intent ? 'enabled' : 'off'; }

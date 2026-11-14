@@ -5,7 +5,7 @@
 import { collectReceiverInfo, codecPowerEfficient } from '../shared/receiver-info';
 import { codecCandidates, probeDecoders, estimateRefreshHz, audioCapabilities } from '../shared/capabilities';
 import { mapTouch, renderQueueDepth, videoRect, canvasTouch } from '../shared/math';
-import type { Hello, DisplayInfo, DisplaySettings, ViewArea } from '../protocol/json';
+import type { Hello, DisplayInfo, DisplaySettings, ViewArea, PlaybackMode } from '../protocol/json';
 import type { TouchContact } from '../protocol/binary';
 import type { PageCommand, WorkerNotice } from './messages';
 import workletUrl from './audio-worklet.ts?worker&url';
@@ -34,6 +34,52 @@ stableScreen.measure(screen.width, screen.height, devicePixelRatio || 1);
 const preferences = storage.load(fragment);
 // Capture is controlled by CarPlay requests rather than a saved UI switch.
 preferences.microphone = true;
+// [local PoC patch — not upstream] 部署级开关，读 localStorage，缺失时取本部署的默认值：
+//  - oxp.fixedGeometry  : 上报固定车机几何（默认 true）。设为 'false' 可回到上游"按客户端真实窗口上报"。
+//  - oxp.wirePlayback   : 线上把 SMART 报成 QUALITY 以拿到中继较大的抗抖动队列（默认 true）。
+const deployFlag = (key: string, fallback: boolean): boolean => {
+  try { const value = localStorage.getItem(key); return value === null ? fallback : value !== 'false'; } catch { return fallback; }
+};
+// 几何锁定：钉死车机几何（避免中途改几何导致 0 帧黑屏）。真实窗口尺寸靠下面的几何信标读出来。
+const FIXED_GEOMETRY = deployFlag('oxp.fixedGeometry', true);
+// [local PoC patch — not upstream] 展示节流：按 iPhone 帧时间戳把成簇到达的帧摊开（默认开）。
+// 设为 'false' 即回到"解码出来立刻上屏"的上游行为。
+// 实测：默认开会让交互变卡（见 review §11 的坑（三））；默认关，需要时用 localStorage 显式打开
+const PRESENT_PACING = deployFlag('oxp.presentPacing', false);
+// [local PoC patch] 最新帧优先：点击/转场优先保证"点到动作完成"的总时长，丢掉中间过时帧
+const LATEST_ONLY = deployFlag('oxp.latestOnly', true);
+// [local PoC patch] 点击音效反馈（WebAudio 合成短促"嗒"，不需要音频文件）
+const TAP_SOUND = deployFlag('oxp.tapSound', true);
+// 遮罩期内容差分（像素比对）默认关：每帧 getImageData 会强制 GPU→CPU 同步，弱车机上足以拖慢触摸上报
+const TAP_DIFF = deployFlag('oxp.tapDiff', false);
+// [local PoC patch — option C] 点击后抑制关键帧请求（毫秒）。0 = 关，回到旧行为。
+// [local PoC patch] 静止画面不该被当成"卡住"：stall 阈值默认从 900ms 提到 1500ms
+const STALL_MS = (() => { try { const n = Number(localStorage['oxp.stallMs']); return Number.isFinite(n) && n >= 300 && n <= 10000 ? n : 1500; } catch { return 1500; } })();
+// [local PoC patch] CarPlay 画面自带的四角圆角要补掉的半径（占画面短边百分比，0=关）
+// 默认 4.2%：实测 CarPlay 748×540 下圆角半径约等于画面短边的 4.2%（≈32px@762）；3.3% 会留下一圈亮弧
+const CORNER_FILL = (() => { try { const n = Number(localStorage['oxp.cornerRadius']); return Number.isFinite(n) && n >= 0 && n <= 12 ? n : 4.2; } catch { return 4.2; } })();
+const TAP_KEY_SUPPRESS = (() => { try { const n = Number(localStorage['oxp.tapKeySuppress']); return Number.isFinite(n) && n >= 0 && n <= 10000 ? n : 1200; } catch { return 1200; } })();
+// 音频拼接处的淡入淡出（ms）：PCM 断点会造成"噼啪/爆破音"，2ms 淡入基本可消掉
+const AUDIO_FADE_MS = (() => { try { const n = Number(localStorage['oxp.audioFade']); return Number.isFinite(n) && n >= 0 && n <= 20 ? n : 2; } catch { return 2; } })();
+// [local PoC patch] 点击后全屏遮罩 + 转菊花，遮住转场卡顿（时长可调，默认 1500ms）
+const TAP_MASK = deployFlag('oxp.tapMask', true);
+// 遮罩时长改为**自动判定**：worker 检测到画面稳定（连续无新帧）就收起；
+// TAP_MASK_MS 只是上限兜底，TAP_MASK_MIN_MS 是最短停留（避免一闪而过看不见）。
+const TAP_MASK_MS = (() => {
+  try { const raw = localStorage.getItem('oxp.tapMaskMs'); const n = raw === null ? NaN : Number(raw); return Number.isFinite(n) && n >= 0 && n <= 15000 ? n : 6000; } catch { return 6000; }
+})();
+const TAP_MASK_MIN_MS = (() => {
+  try { const raw = localStorage.getItem('oxp.tapMaskMinMs'); const n = raw === null ? NaN : Number(raw); return Number.isFinite(n) && n >= 0 && n <= 2000 ? n : 500; } catch { return 500; }
+})();
+// 节流初始展示延迟（ms），可写 localStorage 的 oxp.presentPacing.delay 覆盖。
+// 默认 40：实测延迟 111–132ms 而节奏已接近最优；90 更均匀但延迟 164–199ms。
+const PRESENT_PACING_DELAY = (() => {
+  try { const raw = localStorage.getItem('oxp.presentPacing.delay'); const n = raw === null ? NaN : Number(raw); return Number.isFinite(n) && n >= 0 && n <= 200 ? n : 40; } catch { return 40; }
+})();
+// [local PoC patch — not upstream] 曾经把 SMART 在线上报成 QUALITY，只为拿到中继更大的发送队列；
+// 但 relay 的 hello 回显会带着 playback 回来，worker 因此把本地渲染切到 QUALITY（paced、
+// depth 3、lateBudget 1000ms），实测显示延迟 220~590ms、切换应用像幻灯片。
+// 正确做法：线上保持 SMART，改在中继侧把默认队列预算放到 800ms（见 oxp-web/src/lib.rs）。
 const pairing = new Pairing(storage, fragment);
 const language = selectLanguage(navigator.languages);
 const text = strings[language];
@@ -86,6 +132,8 @@ let initialized = false, starting = false;
 const soundHint = element('sound-hint');
 let audioContext: AudioContext | null = null, player: AudioWorkletNode | null = null, gain: GainNode | null = null;
 let audioActive = false;
+/** [local PoC patch] 声音诊断的一行文字，显示在状态栏上供远程自查。 */
+let audioDiag = '';
 function syncSound(): void {
   const prompt = soundPrompt(uiState === 'playing', preferences.sound, audioContext?.state, audioActive);
   soundHint.hidden = prompt !== 'pill';
@@ -239,6 +287,7 @@ for (const type of ['pointerup', 'pointercancel']) document.addEventListener(typ
   if (decision.request) void requestFullscreen();
 }, { capture: true });
 document.addEventListener('fullscreenchange', () => {
+  setTimeout(reportRealGeometry, 400);   // [local PoC patch] 全屏切换后再打一次几何信标
   if (fullscreen.changed(!!document.fullscreenElement, hello ? measuredDisplay() : undefined)) {
     releaseAll(); pendingFullscreenExit = true; requestAnimationFrame(reportFullscreenExit);
   }
@@ -311,6 +360,18 @@ element<HTMLFormElement>('pairing').onsubmit = event => {
 };
 element('retry').onclick = () => { if (initialized) post({ type: 'reconnect' }); else void start().catch(() => setState('error')); setState('connecting'); };
 function statistics(message: Extract<WorkerNotice, { type: 'stats' }>): void {
+  // [local PoC patch] 便于 CDP 侧取证：把最新一帧统计（含帧到达间隔）挂到 window 上
+  try { (window as unknown as Record<string, unknown>).__oxpStats = message; } catch { }
+  // [local PoC patch — not upstream] 声音出不来时必须能自查：把"音频上下文状态 / 已注册音频流数 /
+  // 已收包数 / 声音开关"直接写在状态栏上（画面在播时替换那行提示文字）。
+  // 车机/手机浏览器上没法接调试器，这一行是唯一可靠的自证途径。
+  try {
+    const ctx = audioContext?.state ?? 'none';
+    const streams = message.audio.length;
+    const packets = message.audio.reduce((n, a) => n + a.packets, 0);
+    audioDiag = `声音诊断 ctx=${ctx} 流=${streams} 包=${packets} 开关=${preferences.sound ? '开' : '关'}`;
+    if (uiState === 'playing') element('subline').textContent = audioDiag;
+  } catch { }
   if (debug.hidden) return;
   const rows: [string, unknown][] = [['Protocol', protocolState], ['Video', `${videoWidth} × ${videoHeight}`],
     ['Rendered / dropped / skipped', `${message.stats.rendered} / ${message.stats.dropped} / ${message.skipped}`],
@@ -337,12 +398,87 @@ void navigator.permissions?.query({ name: 'microphone' as PermissionName }).then
   };
   permission.addEventListener('change', update); update();
 }).catch(() => {});
-const contactLimit = Math.min(10, navigator.maxTouchPoints || 0);
+// [local PoC patch — not upstream] Desktop browsers report navigator.maxTouchPoints = 0, which
+// made contactLimit 0 and silently dropped every pointer→touch forward (`contacts.size >= contactLimit`
+// is always true), so a mouse/trackpad could not drive the CarPlay screen at all. A mouse is one contact.
+const contactLimit = Math.min(10, Math.max(1, navigator.maxTouchPoints || 0));
 const contacts = new Map<number, TouchContact>();
+// [local PoC patch — not upstream] 点击即时反馈：真实 UI 更新要走一趟公网（点击→iPhone→编码→回传），
+// 空档期屏幕完全没反应。按下时先在本地点一个涟漪，手感立刻有回应——不改变真实延迟，只填掉无反馈的空档。
+const rippleStyle = document.createElement('style');
+rippleStyle.textContent = `@keyframes oxpTap { from { transform: scale(.35); opacity: .85 } to { transform: scale(1.2); opacity: 0 } }
+.oxpTap { position: fixed; width: 44px; height: 44px; margin: -22px 0 0 -22px; border-radius: 50%;
+  border: 2px solid rgba(255,255,255,.9); background: rgba(120,180,255,.30); pointer-events: none;
+  z-index: 2147483000; animation: oxpTap 240ms ease-out forwards }`;
+// 懒挂载：模块顶层直接 append 会在没有 <head> 的环境（单元测试的 DOM shim、head 尚未解析的
+// 极端情形）抛出 TypeError，从而让整个接收页初始化失败——第一次点击时再挂，更稳。
+let rippleStyleAttached = false;
+function ensureRippleStyle(): boolean {
+  if (rippleStyleAttached) return true;
+  const host = document.head ?? document.documentElement;
+  if (!host || typeof (host as Element).append !== 'function') return false;
+  host.append(rippleStyle); rippleStyleAttached = true; return true;
+}
+
+// [local PoC patch — not upstream] 点击遮罩：全屏半透明 + 转菊花，遮住 iPhone 侧转场的空档。
+// 只做视觉遮掩，pointer-events:none，绝不影响触控上报；层级压在涟漪之下。
+let maskStyleAttached = false, maskEl: HTMLDivElement | null = null, maskTimer: number | null = null, maskFadeTimer: number | null = null;
+const maskStyle = document.createElement('style');
+maskStyle.textContent = `
+.oxpMask{position:fixed;inset:0;display:grid;place-items:center;background:rgba(0,0,0,.42);
+  opacity:1;transition:opacity .22s ease-out;pointer-events:none;z-index:2147482990}
+.oxpMask::after{content:'';width:84px;height:84px;border-radius:50%;
+  border:6px solid rgba(255,255,255,.22);border-top-color:rgba(255,255,255,.88);
+  animation:oxpSpin .85s linear infinite}
+@keyframes oxpSpin{from{transform:rotate(0)}to{transform:rotate(360deg)}}`;
+function ensureMaskStyle(): boolean {
+  if (maskStyleAttached) return true;
+  const host = document.head ?? document.documentElement;
+  if (!host || typeof (host as Element).append !== 'function') return false;
+  host.append(maskStyle); maskStyleAttached = true; return true;
+}
+let maskStartedAt = 0;
+function showTapMask(): void {
+  try {
+    if (!TAP_MASK || TAP_MASK_MS <= 0) return;
+    if (!ensureMaskStyle() || typeof document.body?.append !== 'function') return;
+    if (maskTimer !== null) clearTimeout(maskTimer);
+    if (maskFadeTimer !== null) clearTimeout(maskFadeTimer);
+    if (!maskEl) { maskEl = document.createElement('div'); maskEl.className = 'oxpMask'; document.body.append(maskEl); }
+    maskEl.style.opacity = '1';
+    maskStartedAt = performance.now();
+    // 兜底：到上限还没收到"稳定"通知就强制收起
+    maskTimer = window.setTimeout(() => hideTapMask(0), TAP_MASK_MS);
+  } catch { /* 纯视觉，失败不影响触控 */ }
+}
+function hideTapMask(notBeforeMs = 0): void {
+  try {
+    if (!maskEl || maskTimer === null && maskFadeTimer !== null) return;
+    const waited = performance.now() - maskStartedAt;
+    const need = Math.max(notBeforeMs, TAP_MASK_MIN_MS);
+    if (waited < need) { window.setTimeout(() => hideTapMask(need), Math.round(need - waited)); return; }
+    if (maskTimer !== null) { clearTimeout(maskTimer); maskTimer = null; }
+    if (maskFadeTimer !== null) clearTimeout(maskFadeTimer);
+    maskEl.style.opacity = '0';
+    maskFadeTimer = window.setTimeout(() => { maskEl?.remove(); maskEl = null; }, 260);
+  } catch { /* 纯视觉 */ }
+}
+function tapRipple(x: number, y: number): void {
+  // 视觉反馈只是锦上添花：任何 DOM 差异都不允许影响触控上报，所以整段兜住异常。
+  try {
+    if (!ensureRippleStyle() || typeof document.body?.append !== 'function') return;
+    const el = document.createElement('div');
+    el.className = 'oxpTap'; el.style.left = `${x}px`; el.style.top = `${y}px`;
+    document.body.append(el);
+    setTimeout(() => el.remove(), 280);
+  } catch { }
+}
+// [local PoC patch — not upstream] pointermove 合并上报用的待发帧句柄
+let moveFrame = 0;
 let videoWidth = 0, videoHeight = 0, worker: Worker | null = null, hello: Hello;
 let micAvailable = false;
 const captureLifecycle = new CaptureLifecycle();
-let supportResult: ((aac: boolean) => void) | null = null;
+let supportResult: ((aac: boolean, opus: boolean) => void) | null = null;
 function stopCapture(): void { captureLifecycle.stop(); showMic('idle'); post({ type: 'mic-detach' }); }
 async function microphone(request: MicFormat | null, token: number): Promise<void> {
   post({ type: 'mic-detach' });
@@ -374,8 +510,32 @@ async function microphone(request: MicFormat | null, token: number): Promise<voi
 // Only these events grant user activation for touch input (pointerdown does so only for a mouse).
 for (const type of ['pointerup', 'touchend', 'click', 'keydown']) {
   document.addEventListener(type, () => {
-    if (audioContext?.state === 'suspended') void audioContext.resume().then(syncSound).catch(() => {});
+    // [local PoC patch — not upstream] 一次轻触要同时解决两件事：拿到浏览器手势（解锁
+    // AudioContext）以及把声音开关打开。只做前者时，如果 `oxp.sound` 被存成 false，用户面对的是
+    // 彻底静音，而且提示卡片在开关关闭时不出现——等于没有任何线索。实测车机上就是
+    // "提示一闪而过 → 标签页被浏览器静音 → 之后怎么点都没声"。
+    if (!preferences.sound) {
+      preferences.sound = true; storage.save(preferences);
+      element('quick-sound').setAttribute('aria-pressed', 'true');
+    }
+    if (gain && audioContext) gain.gain.setValueAtTime(1, audioContext.currentTime);
+    // [local PoC patch — not upstream] iOS 上只调 resume() 有时不够：上下文不是在手势里创建的，
+    // state 会一直停在 suspended，于是"画面在播 + 声音挂起提示常驻 + 标签页没有音频指示"。
+    // 标准做法是在手势里真的播一小段静音缓冲区，把输出通道激活。
+    unlockAudio();
+    syncSound();
   }, { passive: true });
+}
+function unlockAudio(): void {
+  const ctx = audioContext;
+  if (!ctx) return;
+  try {
+    if (ctx.state !== 'running') void ctx.resume().catch(() => { });
+    if (ctx.state === 'running') return;
+    const buffer = ctx.createBuffer(1, 1, 22050);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer; source.connect(ctx.destination); source.start(0);
+  } catch { }
 }
 async function prepareAudio(): Promise<boolean> {
   try {
@@ -405,21 +565,79 @@ function resize(): void {
   const width = Math.max(1, Math.round(box.width * dpr)), height = Math.max(1, Math.round(box.height * dpr));
   if (worker) post({ type: 'resize', width, height }); else { canvas.width = width; canvas.height = height; }
 }
+// [local PoC patch — not upstream] 固定上报的车机几何。
+// 中继是按“客户端上报的 screen / viewport”来决定 CarPlay 画布的：换一个浏览器或改一下窗口大小，
+// 车机身份(headUnit)就跟着变，画布尺寸随之改变，而 CarPlay 的显示尺寸只能在会话建立时协商，
+// 于是每次换浏览器都要重建连接、播放中断。这里把所有客户端都钉成同一套常量，
+// 任何浏览器连上都报告同样的几何 → 中继不再重建连接。
+const FIXED_SCREEN = { width: 748, height: 540, dpr: 1 };   // [local] 540p：480p(666×480) 实测更卡，回退
+const FIXED_VIEWPORT = { width: 1256, height: 906 };   // 车机真实视口 1257×906（偶数化），16:9 会在上下留黑边
+
+// [local PoC patch — not upstream] 几何信标：车机浏览器没有 CDP，窗口真实尺寸只能靠访问日志读。
+// 把 screen/innerWidth/canvas 等真实值打到 /__oxp_geom 上，openresty access_log 会留下完整 query。
+function reportRealGeometry(): void {
+  try {
+    const dpr = devicePixelRatio || 1;
+    const box = canvas.getBoundingClientRect();
+    const q = new URLSearchParams({
+      sw: String(screen.width), sh: String(screen.height), dpr: String(dpr),
+      vw: String(innerWidth), vh: String(innerHeight),
+      cw: String(canvas.width), ch: String(canvas.height),
+      iw: String(Math.round(box.width * dpr)), ih: String(Math.round(box.height * dpr)),
+      fs: document.fullscreenElement ? '1' : '0',
+    });
+    fetch(`/__oxp_geom?${q}`, { cache: 'no-store' }).catch(() => {});
+  } catch { /* 诊断用，失败不影响播放 */ }
+}
+
+
+// [local PoC patch — not upstream] 点击音效：合成两个短音（"嗒"），不加载音频文件。
+let tapAudio: AudioContext | null = null;
+function playTapSound(): void {
+  if (!TAP_SOUND) return;
+  try {
+    tapAudio ??= new AudioContext();
+    if (tapAudio.state === 'suspended') void tapAudio.resume();
+    const ctx = tapAudio, t0 = ctx.currentTime;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(0.09, t0 + 0.004);   // 起音 4 ms
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.055);  // 衰减到 55 ms
+    gain.connect(ctx.destination);
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(1500, t0);
+    osc.frequency.exponentialRampToValueAtTime(700, t0 + 0.05);
+    osc.connect(gain);
+    osc.start(t0); osc.stop(t0 + 0.06);
+  } catch { /* 诊断用途，失败不影响点击 */ }
+}
+
 function measuredDisplay(): DisplayInfo {
-  const dpr = devicePixelRatio || 1, box = canvas.getBoundingClientRect();
-  return { ...hello.displays[0], ...stableScreen.measure(screen.width, screen.height, dpr), safeArea: safeArea(dpr),
-    viewport: { width: Math.max(1, Math.round(box.width * dpr)), height: Math.max(1, Math.round(box.height * dpr)) },
-    fullscreen: !!document.fullscreenElement, fullscreenPreferred: fullscreen.intent };
+  // [local PoC patch] FIXED_GEOMETRY=false 时回到上游：按客户端真实屏幕/视口上报（单元测试用这条）。
+  if (!FIXED_GEOMETRY) {
+    const dpr = devicePixelRatio || 1, box = canvas.getBoundingClientRect();
+    return { ...hello.displays[0], ...stableScreen.measure(screen.width, screen.height, dpr), safeArea: safeArea(dpr),
+      viewport: { width: Math.max(1, Math.round(box.width * dpr)), height: Math.max(1, Math.round(box.height * dpr)) },
+      fullscreen: !!document.fullscreenElement, fullscreenPreferred: fullscreen.intent };
+  }
+  return { ...hello.displays[0], ...FIXED_SCREEN,
+    safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+    viewport: { ...FIXED_VIEWPORT },
+    fullscreen: false, fullscreenPreferred: false };
 }
 function reportDisplay(): void {
   if (!initialized || !hello) return;
   const display = fullscreen.display(measuredDisplay());
   if (displayDebounce.observe(display, performance.now())) {
     hello = { ...hello, displays: [display] }; post({ type: 'hello', hello }); resize();
+    reportRealGeometry();
   }
 }
 // Screen, DPR and safe-area changes may leave the CSS canvas box unchanged.
 setInterval(reportDisplay, 100);
+// [local PoC patch] 几何信标：启动后必打一次，之后每次几何变化再打
+setTimeout(reportRealGeometry, 3000);
 function position(event: PointerEvent, clamp: boolean) {
   const box = canvas.getBoundingClientRect();
   const rect = videoRect(box.width, box.height, viewArea?.width ?? videoWidth, viewArea?.height ?? videoHeight, preferences.fit);
@@ -429,6 +647,10 @@ canvas.addEventListener('pointerdown', event => {
   event.preventDefault();
   const point = position(event, false); if (!point) { wakeGear(); return; }
   if (contacts.has(event.pointerId) || contacts.size >= contactLimit || event.button !== 0) return;
+  tapRipple(event.clientX, event.clientY);   // [local PoC patch] 本地即时反馈（视觉）
+  showTapMask();                             // [local PoC patch] 全屏遮罩 + 转菊花，遮掩转场空档
+  playTapSound();                            // [local PoC patch] 点击音效反馈
+  worker?.postMessage({ type: 'flush' } satisfies PageCommand);   // 清空积压，下一帧立刻上屏
   const used = new Set([...contacts.values()].map(c => c.id));
   const id = Array.from({ length: contactLimit }, (_, i) => i).find(i => !used.has(i));
   if (id === undefined) return;
@@ -438,12 +660,17 @@ canvas.addEventListener('pointerdown', event => {
 canvas.addEventListener('pointermove', event => {
   const contact = contacts.get(event.pointerId); if (!contact) return;
   event.preventDefault(); const point = position(event, true); if (!point) return;
-  contacts.set(event.pointerId, { ...contact, ...point }); post({ type: 'touch', contacts: [...contacts.values()] });
+  contacts.set(event.pointerId, { ...contact, ...point });
+  // [local PoC patch — not upstream] 拖动时每个 pointermove 都整帧上报，和视频抢同一条 WebSocket。
+  // 合并到一帧一次（同一帧内只发最后的坐标），抬手时取消待发的合并帧，保证释放事件不被覆盖。
+  if (moveFrame) return;
+  moveFrame = requestAnimationFrame(() => { moveFrame = 0; if (contacts.size) post({ type: 'touch', contacts: [...contacts.values()] }); });
 });
 canvas.addEventListener('pointerup', event => {
   const contact = contacts.get(event.pointerId); if (!contact) return;
   const point = position(event, true) ?? contact;
   contacts.delete(event.pointerId);
+  if (moveFrame) { cancelAnimationFrame(moveFrame); moveFrame = 0; }   // [local PoC patch] 释放优先
   post({ type: 'touch', contacts: [...contacts.values(), { ...contact, x: point.x, y: point.y, pressed: false }] });
   if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
 });
@@ -483,21 +710,31 @@ async function start(): Promise<void> {
       if (hello) { hello = { ...hello, decoders: hello.decoders.map(d => ({ ...d, hardware: hardware.get(d.codecString) ?? false })) }; if (initialized) post({ type: 'hello', hello }); }
     });
     const [probes, refreshHz] = await Promise.all([probeDecoders(), estimateRefreshHz()]);
-    const dpr = devicePixelRatio || 1;
     hello = { type: 'hello', version: 0, token: pairing.token ?? '',
       decoders: [...new Set(probes.filter(p => p.supported).map(p => p.codecString))].map(codecString => ({ codecString, hardware: hardware.get(codecString) ?? false })),
-      displays: [{ screen: 0, ...stableScreen.measure(screen.width, screen.height, dpr), refreshHz,
-        safeArea: safeArea(dpr) }], maxTouchContacts: contactLimit, audio: [], microphone: false };
+      // [local PoC patch — not upstream] 首帧 hello 也要用固定几何，否则中继在接入瞬间就按
+      // 客户端真实窗口改写 headUnit（之后才被 measuredDisplay 覆盖），连接过程仍会变几何。
+      displays: [{ screen: 0, ...(FIXED_GEOMETRY
+          ? { ...FIXED_SCREEN, safeArea: { top: 0, right: 0, bottom: 0, left: 0 } }
+          : { ...stableScreen.measure(screen.width, screen.height, devicePixelRatio || 1), safeArea: safeArea(devicePixelRatio || 1) }),
+        refreshHz }], maxTouchContacts: contactLimit, audio: [], microphone: false };
     hello = withPlayback(frameRateSync.hello(hello), preferences.playback);
     hello = { ...hello, displays: [fullscreen.display(measuredDisplay())] }; displayDebounce.seed(hello.displays[0]);
     resize();
     worker?.terminate(); void audioContext?.close(); audioContext = null; gain = null;
     let workerFailed = false;
     worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+    worker.postMessage({ type: 'pacing', enabled: PRESENT_PACING, delayMs: PRESENT_PACING_DELAY } satisfies PageCommand);
+    worker.postMessage({ type: 'latestOnly', enabled: LATEST_ONLY } satisfies PageCommand);
+    worker.postMessage({ type: 'tapDiff', enabled: TAP_DIFF } satisfies PageCommand);
+    worker.postMessage({ type: 'tapKeySuppress', ms: TAP_KEY_SUPPRESS } satisfies PageCommand);
+    worker.postMessage({ type: 'cornerFill', percent: CORNER_FILL } satisfies PageCommand);
+    worker.postMessage({ type: 'stallMs', ms: STALL_MS } satisfies PageCommand);
+    worker.postMessage({ type: 'audioFade', ms: AUDIO_FADE_MS } satisfies PageCommand);
     worker.onmessage = (event: MessageEvent<WorkerNotice>) => {
       const message = event.data;
       switch (message.type) {
-        case 'audio-support': supportResult?.(message.aac); supportResult = null; break;
+        case 'audio-support': supportResult?.(message.aac, !!message.opus); supportResult = null; break;
         case 'audio-active': audioActive = message.active; syncSound(); break;
         case 'mic': requestedMic = message; void microphone(message.request, message.token); break;
         case 'status':
@@ -556,19 +793,21 @@ async function start(): Promise<void> {
           releaseAll(); videoWidth = message.format?.width ?? 0; videoHeight = message.format?.height ?? 0;
           showCodecInUse(message.format?.codec); updatePictureSize();
           break;
+        // [local PoC patch] 画面已稳定（或到上限）→ 立即收起点击遮罩
+        case 'tapSettled': hideTapMask(0); break;
         case 'stats': statistics(message); break;
       }
     };
-    worker.onerror = () => { workerFailed = true; supportResult?.(false); supportResult = null; stopCapture(); releaseAll(); setState('error'); };
+    worker.onerror = () => { workerFailed = true; supportResult?.(false, false); supportResult = null; stopCapture(); releaseAll(); setState('error'); };
     const worklet = await prepareAudio();
-    const aac = await new Promise<boolean>(resolve => {
-      const timeout = setTimeout(() => { supportResult = null; resolve(false); }, 2000);
-      supportResult = supported => { clearTimeout(timeout); resolve(supported); };
+    const [aac, opus] = await new Promise<[boolean, boolean]>(resolve => {
+      const timeout = setTimeout(() => { supportResult = null; resolve([false, false]); }, 2000);
+      supportResult = (supported, opusSupported) => { clearTimeout(timeout); resolve([supported, opusSupported]); };
       post({ type: 'audio-probe' });
     });
     if (workerFailed) throw new Error('Receiver worker failed');
     micAvailable = worklet && typeof navigator.mediaDevices?.getUserMedia === 'function';
-    hello = { ...hello, ...audioCapabilities(worklet, aac, preferences.microphone && micAvailable) };
+    hello = { ...hello, ...audioCapabilities(worklet, aac, preferences.microphone && micAvailable, opus) };
     hello = { ...hello, decoders: hello.decoders.map(d => ({ ...d, hardware: hardware.get(d.codecString) ?? false })) };
     const offscreen = canvas.transferControlToOffscreen();
     const message: PageCommand = { type: 'init', canvas: offscreen, url: `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/oxp/v0`, hello,

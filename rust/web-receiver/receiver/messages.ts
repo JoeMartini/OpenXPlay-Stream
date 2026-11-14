@@ -25,10 +25,21 @@ export type PageCommand =
   { type: 'mic-port'; port: MessagePort; token: number } |
   { type: 'pair'; token: string } |
   { type: 'reconnect' } |
-  { type: 'restart' } |
+  { type: 'restart' } | { type: 'pacing'; enabled: boolean; delayMs?: number }
+  // [local PoC patch] 最新帧优先 + 点击清空积压
+  | { type: 'latestOnly'; enabled: boolean }
+  | { type: 'tapDiff'; enabled: boolean }
+  | { type: 'tapKeySuppress'; ms: number } |
+  { type: 'cornerFill'; percent: number }
+  | { type: 'stallMs'; ms: number }
+  | { type: 'audioFade'; ms: number }
+  | { type: 'flush' } |
   { type: 'fit'; fit: 'fit' | 'fill' } |
   { type: 'stop' };
 export type WorkerNotice =
+  // [local PoC patch] 点击后画面是否已经"稳定"（用于自动收起遮罩）
+  { type: 'tapSettled'; ms: number; settled: boolean } |
+  { type: 'tapWaiting'; ms: number } |
   { type: 'host-ui' } |
   { type: 'display-disconnected' } |
   import('../protocol/json').DisplaySettings | import('../protocol/json').ViewArea |
@@ -37,10 +48,18 @@ export type WorkerNotice =
   { type: 'hold'; active: boolean } |
   { type: 'ended' } |
   { type: 'rejected'; token: string } |
-  { type: 'audio-support'; aac: boolean } |
+  { type: 'audio-support'; aac: boolean; opus?: boolean } |
   { type: 'audio-active'; active: boolean } |
   { type: 'mic'; stream: number; request: import('../protocol/json').MicFormat | null; token: number } |
   { type: 'status'; text: string } |
   (import('../protocol/json').WelcomeDetails & { type: 'welcome'; plugins?: { host: string }; sourceUrl: string; token: string }) |
   { type: 'format'; format: VideoFormat | null } |
-  { type: 'stats'; stats: Stats; skipped: number; renderQueue: number; queueDepth: number; playback: PlaybackMode; audio: AudioDebug[]; audioBuffers: AudioBufferDebug[] };
+  // [local PoC patch — not upstream] frameGapsMs: 最近若干视频帧到达间隔（ms），诊断帧率节奏用
+  { type: 'stats'; stats: Stats; skipped: number; renderQueue: number; queueDepth: number; playback: PlaybackMode; audio: AudioDebug[]; audioBuffers: AudioBufferDebug[]; frameGapsMs?: number[]; frameBytes?: number[]; arrivalLog?: { t: number; gap: number; bytes: number; pts?: number }[];
+    // [local PoC patch] 展示节流诊断：实际延迟、出帧间隔、迟到比例
+    latestOnly?: boolean;
+    tapLatency?: { firstArrivalMs: number | null; firstDrawMs: number | null; frames: number; settleMs?: number; settleReason?: string; transitionMs?: number | null };
+    lastDiffRatio?: number | null;
+    staleDropped?: number;
+    tapKeysSuppressed?: number;
+    pacingDiagnostics?: { enabled: boolean; delayMs: number; lateRatio: number; presentLatencyP50Ms: number | null; presentLatencyP90Ms: number | null; drawGapP50Ms: number | null; drawGapsMs: number[]; presentLatencyMs: number[] } };

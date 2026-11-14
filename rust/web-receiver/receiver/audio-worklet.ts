@@ -8,7 +8,8 @@ declare const sampleRate: number;
 declare class AudioWorkletProcessor { readonly port: MessagePort; constructor(options?: unknown); }
 declare function registerProcessor(name: string, processor: typeof AudioWorkletProcessor): void;
 class Player extends AudioWorkletProcessor {
-  private streams = new Map<number, { stream: number; buffer: JitterBuffer; converters: Resampler[]; min: number; max: number }>();
+  private fadeMs = 0;
+  private streams = new Map<number, { stream: number; buffer: JitterBuffer; converters: Resampler[]; min: number; max: number; expectedPtsUs?: number; paddedMs: number }>();
   private link?: MessagePort;
   private playing = new Set<number>();
   private ticks = 0;
@@ -19,9 +20,10 @@ class Player extends AudioWorkletProcessor {
       this.link = event.data.port;
       this.link!.onmessage = ({ data }) => {
         if (data.type === 'clear') { this.streams.clear(); this.underruns = 0; return; }
+        if (data.type === 'fade') { this.fadeMs = Number(data.ms) || 0; return; }
         if (data.type === 'format') {
-          this.streams.set(data.run, { stream: data.stream, buffer: new JitterBuffer(sampleRate, data.channels, data.maxTargetMs),
-            converters: Array.from({ length: data.channels }, () => new Resampler(data.rate, sampleRate)), min: 0, max: 0 });
+          this.streams.set(data.run, { stream: data.stream, buffer: new JitterBuffer(sampleRate, data.channels, data.maxTargetMs, this.fadeMs),
+            converters: Array.from({ length: data.channels }, () => new Resampler(data.rate, sampleRate)), min: 0, max: 0, paddedMs: 0 });
           return;
         }
         const stream = this.streams.get(data.run);

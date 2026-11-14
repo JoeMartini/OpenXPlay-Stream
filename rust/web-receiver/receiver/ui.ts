@@ -161,5 +161,11 @@ export function applyReducedMotion(target: { classList: { toggle(name: string, f
 
 /** Choose one audio action according to the visible video, independently of protocol status. */
 export function soundPrompt(playing: boolean, enabled: boolean, audioState: string | undefined, audioActive = true): 'pill' | 'card' | null {
-  return enabled && audioActive && audioState === 'suspended' ? playing ? 'pill' : 'card' : null;
+  // [local PoC patch — not upstream] 声音提示改成"只要被浏览器挂起就常驻"。
+  // 原实现还要求 audioActive（已经有一条音频流注册上来），可一旦解码器建不起来（例如浏览器
+  // 说支持 opus 但 configure 抛错），音频流会被立刻拆掉，提示就一闪而过，用户根本来不及点；
+  // 而此时浏览器已经静音了标签页 —— "画面正常、提示闪一下、然后彻底没声" 最难自查。
+  // `closed` / 无上下文时不提示（那是准备阶段失败，由状态栏的诊断文字负责说明）。
+  void audioActive;
+  return enabled && audioState === 'suspended' ? playing ? 'pill' : 'card' : null;
 }

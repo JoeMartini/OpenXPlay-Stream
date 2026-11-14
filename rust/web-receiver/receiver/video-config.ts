@@ -4,10 +4,14 @@
 
 import type { VideoFormat } from '../protocol/json';
 
-/** Preserve the codec string and decoder record (avcC or hvcC) from Stream. */
+/** Preserve the codec string and decoder record (avcC or hvcC) from Stream.
+ *  'prefer-hardware' makes isConfigSupported() return false on hosts without a hardware
+ *  H.264 decoder (GPU-less servers, software-only browsers), so a browser that could decode
+ *  in software refuses the stream. 'no-preference' keeps hardware when present and still
+ *  allows the software fallback. [local PoC patch — not upstream] */
 export function videoDecoderConfig(format: VideoFormat): VideoDecoderConfig {
   return { codec: format.codecString,
     description: Uint8Array.from(atob(format.config), c => c.charCodeAt(0)),
     codedWidth: format.width, codedHeight: format.height,
-    hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true };
+    hardwareAcceleration: 'no-preference', optimizeForLatency: true };
 }

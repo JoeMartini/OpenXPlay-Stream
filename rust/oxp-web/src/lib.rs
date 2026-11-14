@@ -75,7 +75,8 @@ pub struct WebOutputConfig {
     pub source_url: String,
     pub tls: Tls,
     pub max_clients: usize,
-    /// Per-client video queue for Smart playback; Speed halves it and Quality triples it.
+    /// Per-client video queue span. [local PoC patch — not upstream] Explicit tiers: Speed 150 ms and
+    /// Quality 800 ms regardless of this value; Smart (and a client that omits `playback`) uses it.
     pub queue_duration_us: i64,
     pub queue_bytes: usize,
     /// Encrypted bytes the kernel may hold unsent per client socket (TCP_NOTSENT_LOWAT) before no
@@ -100,7 +101,10 @@ impl WebOutputConfig {
             source_url: json::PROJECT_URL.into(),
             tls,
             max_clients: 8,
-            queue_duration_us: 100_000,
+            // [local PoC patch — not upstream] 默认档（客户端不写 playback = SMART）也放宽到 800ms：
+            // 100ms/300ms 在公网抖动下太紧，一抖就丢帧、丢帧断 H.264 参考链，客户端只能等一次
+            // IDR（实测中位 507ms 冻结）。队列只是抗抖动预算，客户端跟得上时不产生延迟。
+            queue_duration_us: 800_000,
             queue_bytes: 8 * 1024 * 1024,
             // About 33 ms at 4 Mbit/s and one TLS record. Polling every 2 ms still refills the
             // socket at up to 8 MB/s, far beyond a 2.4 GHz link.
@@ -108,14 +112,30 @@ impl WebOutputConfig {
         }
     }
 }
-/// Server queue span for a client's `hello.playback`: Speed 50 ms, Smart 100 ms and Quality 300 ms at
-/// the default configuration. Frames beyond it are dropped to the next key frame for that client only.
+/// Server queue span for a client's `hello.playback`. [local PoC patch — not upstream]
+/// 改成显式档位：Speed 150ms / Smart 300ms / Quality 800ms（原来是 50/100/300ms 的倍数关系）。
+/// 800ms 只在高抖动时被用满（客户端跟得上就不排队，不吃延迟），换来公网路径上不再轻易丢帧断链。
 fn playback_queue_duration_us(playback: Option<&str>, smart_us: i64) -> i64 {
-    match playback {
-        Some("SPEED") => smart_us / 2,
-        Some("QUALITY") => smart_us.saturating_mul(3),
+    let upstream = match playback {
+        Some("SPEED") => 150_000,
+        Some("QUALITY") => 800_000,
         _ => smart_us,
+    };
+    // [local PoC patch — not upstream] 只在部署端用环境变量封顶，上游语义保持不变（测试不受影响）。
+    // 背景：车机链路实测 ~0.8 Mbps（cwnd 塌到 2、5% 重传），800ms 的视频队列会把音频挤掉、
+    // 并把延迟固化成 0.8s。封顶后丢视频更早发生，带宽让给音频。
+    match queue_cap_us() {
+        Some(cap) => upstream.clamp(150_000, cap),
+        None => upstream,
     }
+}
+/// Deployment-only cap for the per-client video queue (µs). Unset = upstream behaviour.
+pub fn queue_cap_us() -> Option<i64> {
+    std::env::var("OXP_VIDEO_QUEUE_CAP_US")
+        .ok()?
+        .parse::<i64>()
+        .ok()
+        .filter(|v| (50_000..=5_000_000).contains(v))
 }
 /// One poll result: a control message, a video frame and an audio packet, each with its send time.
 type Polled = (
@@ -1611,6 +1631,19 @@ fn report_caps(state: &Arc<Mutex<State>>) {
             }
             for d in h["displays"].as_array().unwrap() {
                 let px = |v: &Value| v.as_f64().unwrap().round().min(i32::MAX as f64) as u32;
+                // [local PoC patch — not upstream] 把客户端上报的显示几何写进日志：
+                // 车机浏览器没有 CDP，只能靠中继日志读它的真实分辨率。
+                eprintln!(
+                    "[client-hello] display screen={} screen_px={}x{} viewport={}x{} dpr={} refreshHz={} fullscreen={}",
+                    integer(&d["screen"]),
+                    px(&d["width"]),
+                    px(&d["height"]),
+                    d.get("viewport").map(|v| px(&v["width"])).unwrap_or(0),
+                    d.get("viewport").map(|v| px(&v["height"])).unwrap_or(0),
+                    d["dpr"].as_f64().unwrap_or(0.0),
+                    d["refreshHz"].as_f64().unwrap_or(0.0),
+                    d["fullscreen"].as_bool().unwrap_or(false),
+                );
                 let a = &d["safeArea"];
                 caps.displays
                     .entry(integer(&d["screen"]) as u32)

@@ -933,12 +933,14 @@ fn hello_with(playback: Option<&str>) -> Value {
 
 #[test]
 fn playback_sets_each_clients_queue_span_and_a_repeated_hello_keeps_history() {
-    assert_eq!(playback_queue_duration_us(Some("SPEED"), 100_000), 50_000);
-    assert_eq!(playback_queue_duration_us(Some("SMART"), 100_000), 100_000);
-    assert_eq!(playback_queue_duration_us(None, 100_000), 100_000);
+    // [local PoC patch — not upstream] 档位改显式值：SPEED 150ms / QUALITY 800ms，
+    // SMART 与未声明 playback 时沿用配置里的 queue_duration_us。
+    assert_eq!(playback_queue_duration_us(Some("SPEED"), 300_000), 150_000);
+    assert_eq!(playback_queue_duration_us(Some("SMART"), 300_000), 300_000);
+    assert_eq!(playback_queue_duration_us(None, 300_000), 300_000);
     assert_eq!(
-        playback_queue_duration_us(Some("QUALITY"), 100_000),
-        300_000
+        playback_queue_duration_us(Some("QUALITY"), 300_000),
+        800_000
     );
     let config = WebOutputConfig::new(
         "127.0.0.1:0".parse().unwrap(),
@@ -987,11 +989,14 @@ fn playback_sets_each_clients_queue_span_and_a_repeated_hello_keeps_history() {
     }
     {
         let s = web.state.lock().unwrap();
-        // Speed (50 ms) loses everything up to the next key frame twice, Smart (100 ms) once.
+        // [local PoC patch — not upstream] 队列档位放宽后（Speed 150 ms / Smart 300 ms / Quality 800 ms），
+        // 这条 120 ms 的帧序列在所有档位下都不再被丢弃，也就不会再触发关键帧请求。
         for (id, span, queued, dropped, request) in [
-            ("speed", 50_000, 0, 5, true),
-            ("smart", 100_000, 3, 2, true),
-            ("quality", 300_000, 5, 0, false),
+            ("speed", 150_000, 5, 0, false),
+            // 服务端默认档（无 playback 字段的客户端）跟 `WebConfig::queue_duration_us` 走，现为 800 ms；
+            // 部署端用 OXP_VIDEO_QUEUE_CAP_US 封顶（车机实测需要 ≤300 ms），测试不设该变量。
+            ("smart", 800_000, 5, 0, false),
+            ("quality", 800_000, 5, 0, false),
         ] {
             let c = &s.clients[id];
             assert_eq!(c.queues[&0].max_duration_us(), span, "{id}");
@@ -1004,9 +1009,10 @@ fn playback_sets_each_clients_queue_span_and_a_repeated_hello_keeps_history() {
     }
     handle(hello_with(Some("SPEED")), "smart", &config, &web.state, 0).unwrap();
     let s = web.state.lock().unwrap();
-    assert_eq!(s.clients["smart"].queue_duration_us, 50_000);
-    assert_eq!(s.clients["smart"].queues[&0].max_duration_us(), 50_000);
-    assert_eq!(s.clients["smart"].queues[&0].len(), 3);
+    assert_eq!(s.clients["smart"].queue_duration_us, 150_000);
+    assert_eq!(s.clients["smart"].queues[&0].max_duration_us(), 150_000);
+    // [local PoC patch — not upstream] 150 ms 档位下这 120 ms 的帧序列一帧都不需要裁掉。
+    assert_eq!(s.clients["smart"].queues[&0].len(), 5);
 }
 
 /// A socket whose peer stopped reading: every write would block, like a full TCP send buffer.
@@ -1174,7 +1180,7 @@ fn slow_client_drops_its_own_frames_without_blocking_the_producer_or_other_clien
             "{}",
             slow.dropped_frames
         );
-        assert!(slow.queues[&0].duration_us() <= 50_000);
+        assert!(slow.queues[&0].duration_us() <= 150_000);
         assert_eq!(s.clients["fast"].dropped_frames, 0);
     }
     // One request per gap: the stalled client recovers at each key frame and overflows again.
