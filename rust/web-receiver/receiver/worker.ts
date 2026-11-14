@@ -373,7 +373,7 @@ function render(): void {
 let cornerRadiusPct = 4.2;   // 圆角半径 = 画面短边 4.2%（实测 R≈32px@762）
 
 /** 四个角的补填色（用户口径：取圆角内侧像素的颜色，直接填）。 */
-let cornerColors: Rgb[] | null = null;
+let cornerColors: Rgb[][] | null = null;
 let cornerColorsAt = 0;
 
 /** 一小块的平均色。 */
@@ -392,17 +392,21 @@ function patchColor(ctx: OffscreenCanvasRenderingContext2D, x: number, y: number
  * 取样点固定在弧的内侧一点（沿对角线 offset = R·0.414 + 6）——就是画面紧贴圆角处的颜色，
  * 不做中位数、不挑最暗最亮、不搞镜像。用户要的就是这件事。
  */
-function cornerFillColors(ctx: OffscreenCanvasRenderingContext2D, rect: { x: number; y: number; width: number; height: number }, radius: number): Rgb[] {
+function cornerFillColors(ctx: OffscreenCanvasRenderingContext2D, rect: { x: number; y: number; width: number; height: number }, radius: number): Rgb[][] {
   // 取样点是"离角落这么远"——不是"离圆心这么远"。弧上离角最近的距离是 R·0.414，
   // 再加 6px 就是紧贴圆角内侧的那一块（实测 R=32 时为 19px）。
-  const inside = Math.round(radius * 0.414) + 6;
+  const inside = Math.round(radius * 0.414) + 6;      // 紧贴圆角内侧
+  const deeper = inside + Math.round(radius * 0.7);   // 再往画面里一档（跟壁纸渐变）
   const corners: { x: number; y: number; sx: 1 | -1; sy: 1 | -1 }[] = [
     { x: rect.x, y: rect.y, sx: 1, sy: 1 },                                              // 左上
     { x: rect.x + rect.width - 1, y: rect.y, sx: -1, sy: 1 },                            // 右上
     { x: rect.x, y: rect.y + rect.height - 1, sx: 1, sy: -1 },                           // 左下
     { x: rect.x + rect.width - 1, y: rect.y + rect.height - 1, sx: -1, sy: -1 },         // 右下
   ];
-  return corners.map(corner => patchColor(ctx, corner.x + corner.sx * inside, corner.y + corner.sy * inside));
+  return corners.map(corner => [
+    patchColor(ctx, corner.x + corner.sx * inside, corner.y + corner.sy * inside),
+    patchColor(ctx, corner.x + corner.sx * deeper, corner.y + corner.sy * deeper),
+  ]);
 }
 
 function fillCorners(rect: { x: number; y: number; width: number; height: number }): void {
@@ -418,13 +422,14 @@ function fillCorners(rect: { x: number; y: number; width: number; height: number
       cornerColors = cornerFillColors(ctx, rect, radius);
       cornerColorsAt = now;
     }
-    // 方框向外多盖 4px、"不填的圆"向内收 6px：把圆角边缘那圈抗锯齿/高光细线也一起盖掉，
-    // 否则填完颜色对了、还留一条发丝般的弧线。
-    const square = radius + 4;
-    const inner = Math.max(1, radius - 6);
+    // 覆盖带：方框向外多盖 8px、"不填的圆"向内收 10px。
+    // 圆角边缘自带一圈高光，它的切点（沿两条边、距角约 R 处）最容易残留成亮点，
+    // 只有把覆盖带放宽才盖得住——实测 +4/-6 时左边仍能看到两点缝隙。
+    const square = radius + 10;
+    const inner = Math.max(1, Math.round(radius * 0.7));
     const centers = cornerCenters(rect, radius);
     for (let index = 0; index < centers.length; index++) {
-      const center = centers[index], color = cornerColors[index];
+      const center = centers[index], pair = cornerColors[index];
       const x = center.sx > 0 ? center.cx - radius : center.cx + radius - square;
       const y = center.sy > 0 ? center.cy - radius : center.cy + radius - square;
       ctx.save();
@@ -432,7 +437,13 @@ function fillCorners(rect: { x: number; y: number; width: number; height: number
       ctx.rect(x, y, square, square);
       ctx.arc(center.cx, center.cy, inner, 0, Math.PI * 2);   // 方形减一个圆 = 缺角
       ctx.clip('evenodd');
-      ctx.fillStyle = `rgb(${color[0]},${color[1]},${color[2]})`;
+      // 两个取样点之间做线性渐变：壁纸是渐变的，单色会在弧线处留一条色差细线（"缝隙"）。
+      const nearX = x + (center.sx > 0 ? 0 : square), nearY = y + (center.sy > 0 ? 0 : square);
+      const farX = x + (center.sx > 0 ? square : 0), farY = y + (center.sy > 0 ? square : 0);
+      const gradient = ctx.createLinearGradient(nearX, nearY, farX, farY);
+      gradient.addColorStop(0, `rgb(${pair[0][0]},${pair[0][1]},${pair[0][2]})`);
+      gradient.addColorStop(1, `rgb(${pair[1][0]},${pair[1][1]},${pair[1][2]})`);
+      ctx.fillStyle = gradient;
       ctx.fillRect(x, y, square, square);
       ctx.restore();
     }
