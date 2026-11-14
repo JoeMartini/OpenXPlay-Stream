@@ -418,22 +418,29 @@ function fillCorners(rect: { x: number; y: number; width: number; height: number
       cornerColors = cornerFillColors(ctx, rect, radius);
       cornerColorsAt = now;
     }
-    // 方框向外多盖 4px、"不填的圆"向内收 6px：把圆角边缘那圈抗锯齿/高光细线也一起盖掉，
-    // 否则填完颜色对了、还留一条发丝般的弧线。
-    const square = radius + 4;
-    const inner = Math.max(1, radius - 6);
+    // 曲边三角形：尖角 = 画面角（不向外加厚度），两条直边比圆角半径长一点（1.35R），
+    // 曲边用一条二次贝塞尔，**控制点就是尖角**——这样曲边只会比原弧深入 ~2px
+    // （原弧离角最近 0.414R≈13px，这条曲边中段 ≈15.5px），刚好把边缘那圈高光盖掉，
+    // 又不会像"过两个腿端的圆弧"那样反过来盖不满。
+    // 直边长度直接决定曲边深入多少：曲边中段离角 = 0.354 × legEnd。
+    // 原弧（= CarPlay 那圈亮边）离角 0.414R≈13px，所以 legEnd 必须让曲边落在它外侧
+    // 至少几像素，否则填充边界正好压在亮边上，留一条 1px 亮缝（实测 index 11 处亮度 79→109）。
+    const legEnd = Math.round(radius * 1.7);
     const centers = cornerCenters(rect, radius);
     for (let index = 0; index < centers.length; index++) {
       const center = centers[index], color = cornerColors[index];
-      const x = center.sx > 0 ? center.cx - radius : center.cx + radius - square;
-      const y = center.sy > 0 ? center.cy - radius : center.cy + radius - square;
+      const toCanvas = (u: number, v: number): [number, number] => [center.cx + center.sx * u, center.cy + center.sy * v];
+      const tip = toCanvas(-radius, -radius);                 // 尖角 = 画面角
+      const legA = toCanvas(legEnd - radius, -radius);        // 沿一条边伸出
+      const legB = toCanvas(-radius, legEnd - radius);        // 沿另一条边伸出
       ctx.save();
       ctx.beginPath();
-      ctx.rect(x, y, square, square);
-      ctx.arc(center.cx, center.cy, inner, 0, Math.PI * 2);   // 方形减一个圆 = 缺角
-      ctx.clip('evenodd');
+      ctx.moveTo(tip[0], tip[1]);
+      ctx.lineTo(legA[0], legA[1]);
+      ctx.quadraticCurveTo(tip[0], tip[1], legB[0], legB[1]);
+      ctx.closePath();
       ctx.fillStyle = `rgb(${color[0]},${color[1]},${color[2]})`;
-      ctx.fillRect(x, y, square, square);
+      ctx.fill();
       ctx.restore();
     }
   } catch { cornerRadiusPct = 0; }
