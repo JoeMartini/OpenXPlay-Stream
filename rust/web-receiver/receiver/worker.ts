@@ -331,7 +331,6 @@ function render(): void {
     fillCorners(r);   // [local PoC patch] CarPlay 自带的四角圆角：用内侧颜色补掉缺角
     presented = { at: now, ptsUs: item.frame.timestamp };
     if (lastFlushAt && tapLatency.firstDrawMs === null) tapLatency.firstDrawMs = Math.round(now - lastFlushAt);
-    if (lastFlushAt && now - lastFlushAt <= TAP_HOLD_MAX_MS) sampleDiff(item.frame);   // 只在遮罩期间做差分（且默认关）
     const resumed = hold.deadline !== null;
     updateHold('frame');
     if (restartSession === null && (!playing || resumed)) { playing = true; notice({ type: 'playing' }); }
@@ -445,41 +444,6 @@ function fillCorners(rect: { x: number; y: number; width: number; height: number
     }
   } catch { cornerRadiusPct = 0; }
 }
-let tapDiffEnabled = false;   // 默认关：每帧 getImageData 会强制 GPU→CPU 同步，弱车机上足以拖慢触摸上报
-let lastDiffSampleAt = 0;
-function sampleDiff(frame: VideoFrame): void {
-  if (!tapDiffEnabled) return;
-  const t = performance.now();
-  if (t - lastDiffSampleAt < 40) return;   // 限频：每帧 getImageData 会强制 GPU→CPU 同步，车机 WebView 上很贵
-  lastDiffSampleAt = t;
-  try {
-    diffCanvas ??= new OffscreenCanvas(DIFF_W, DIFF_H);
-    diffCtx ??= diffCanvas.getContext('2d', { willReadFrequently: true });
-    if (!diffCtx) return;
-    diffCtx.drawImage(frame, 0, 0, DIFF_W, DIFF_H);
-    const now = diffCtx.getImageData(0, 0, DIFF_W, DIFF_H).data;
-    const ratio = (a: Uint8ClampedArray, b: Uint8ClampedArray) => {
-      let changed = 0;
-      for (let i = 0; i < a.length; i += 4) {
-        if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > DIFF_PIXEL) changed++;
-      }
-      return changed / (DIFF_W * DIFF_H);
-    };
-    baselineThumb ??= new Uint8ClampedArray(now);          // 点击后的第一帧作为基线
-    // 转场开始 = 相对"点击时刻的画面"整屏变了（App 拉起多是渐变，逐帧比会低估）
-    if (!sawTransition && ratio(baselineThumb, now) >= TRANSITION_DIFF) {
-      sawTransition = true;
-      transitionAtMs = lastFlushAt ? Math.round(performance.now() - lastFlushAt) : 0;
-      baselineThumb = new Uint8ClampedArray(now);          // 转场期间重新取基线，避免把整段动画算成"还在变"
-    }
-    if (prevThumb) {
-      lastDiffRatio = ratio(prevThumb, now);               // 逐帧差分 → 判断画面是否还在动
-      staticRun = lastDiffRatio < DIFF_STATIC_RATIO ? staticRun + 1 : 0;
-    }
-    prevThumb = now;
-  } catch { /* 诊断用途 */ }
-}
-
 // [local PoC patch] 自动判定点击遮罩该盖多久：等到画面不再变化（或到上限）就通知主线程收起
 function watchTapSettle(fromAt: number): void {
   if (settleTimer !== null) { clearInterval(settleTimer); settleTimer = null; }
@@ -493,15 +457,13 @@ function watchTapSettle(fromAt: number): void {
     // ① 帧到达静默（目的界面完全静止）
     // 静默判定要求已收到 ≥3 帧：转场期间帧很稀疏（实测 7–16fps，间隔 p90 235ms），只看一两帧容易提前收起
     else if (tapLatency.frames >= 3 && elapsed >= SETTLE_MIN_MS && now - lastArrivalAt >= SETTLE_GAP_MS) { done = true; settled = true; }
-    // ② 内容差分变小并连续两帧（目的界面自己在动，但转场已经结束）
-    else if (tapLatency.frames >= 2 && elapsed >= SETTLE_MIN_MS && staticRun >= 2) { done = true; settled = true; }
     if (!done) return;
     if (settleTimer !== null) { clearInterval(settleTimer); settleTimer = null; }
     tapLatency.settleMs = Math.round(elapsed);
     tapLatency.transitionMs = sawTransition ? transitionAtMs : null;
     tapLatency.settleReason = elapsed >= SETTLE_MAX_MS ? 'cap'
       : (!sawTransition ? (elapsed >= TAP_NOOP_MS ? 'no-op' : 'hold-timeout')
-      : (staticRun >= 2 ? 'content-static' : 'arrival-quiet'));
+      : 'arrival-quiet');
     notice({ type: 'tapSettled', ms: Math.round(elapsed), settled });
   }, 60);
 }
@@ -678,15 +640,9 @@ const TAP_NOOP_MS = 700;
 // 所以必须先"看到转场真的开始了"（画面出现大幅变化）才允许收起遮罩，否则遮罩会盖在空气上。
 // 阈值取低一些：误判成"有转场"只会让遮罩多盖一会儿（有 settle+上限兜底），
 // 漏判会让遮罩盖在空气上——用户实测抱怨的正是后者，所以宁可敏感。
-const TRANSITION_DIFF = 0.14;      // 相对点击时刻画面变化比例，超过即视为转场开始
 const NO_TRANSITION_MS = 1200;     // 到点还没有任何大幅变化 → 认定这次点击没有引发画面变化
 // [local PoC patch] 内容差分：遮罩期间对每帧取 64×36 缩略图做像素差分，
 // 用"画面变化幅度"判断转场有没有结束 —— 光看"帧到没到"在目的界面自己在动时会误判。
-const DIFF_W = 64, DIFF_H = 36, DIFF_PIXEL = 24, DIFF_STATIC_RATIO = 0.12;
-let diffCanvas: OffscreenCanvas | null = null, diffCtx: OffscreenCanvasRenderingContext2D | null = null;
-let prevThumb: Uint8ClampedArray | null = null;
-let baselineThumb: Uint8ClampedArray | null = null;   // 点击时刻的画面，用来判断"整屏换了没有"
-let staticRun = 0, lastDiffRatio: number | null = null;
 let sawTransition = false, transitionAtMs = 0;
 let tapLatency: { firstArrivalMs: number | null; firstDrawMs: number | null; frames: number; settleMs?: number; settleReason?: string; transitionMs?: number | null } = { firstArrivalMs: null, firstDrawMs: null, frames: 0 };
 const arrivalByPts = new Map<number, number>();
@@ -802,9 +758,6 @@ scope.onmessage = (event: MessageEvent<PageCommand>) => {
       audioPort?.postMessage({ type: 'fade', ms: Number(message.ms) || 0 });
       break;
     case 'cornerFill': cornerRadiusPct = Math.min(12, Math.max(0, Number(message.percent) || 0)); break;
-    case 'tapDiff':
-      tapDiffEnabled = !!message.enabled;
-      break;
     case 'latestOnly':
       latestOnly = !!message.enabled;
       break;
@@ -820,7 +773,7 @@ scope.onmessage = (event: MessageEvent<PageCommand>) => {
       presenter?.reset();
       lastFlushAt = performance.now();
       tapLatency = { firstArrivalMs: null, firstDrawMs: null, frames: 0 };
-      prevThumb = null; baselineThumb = null; staticRun = 0; lastDiffRatio = null; sawTransition = false; transitionAtMs = 0;
+      sawTransition = false; transitionAtMs = 0;
       watchTapSettle(lastFlushAt);
       break;
     // [local PoC patch] 展示节流开关（默认由主线程按 deployFlag 下发）
@@ -915,5 +868,5 @@ const statsTimer = setInterval(() => {
   // [local PoC patch] 附带最近 60 个帧到达间隔（ms），供诊断帧率节奏
   send(stats); notice({ type: 'stats', stats, skipped, renderQueue: Math.max(0, frames.length - 1), queueDepth, playback: mode, audio, audioBuffers,
     frameGapsMs: arrivalGapsMs.slice(-60), frameBytes: arrivalBytes.slice(-60), arrivalLog: arrivalLog.slice(-240),
-    pacingDiagnostics: pacingDiagnostics(), latestOnly, tapLatency, staleDropped, lastDiffRatio, tapKeysSuppressed });
+    pacingDiagnostics: pacingDiagnostics(), latestOnly, tapLatency, staleDropped, tapKeysSuppressed });
 }, 1000);

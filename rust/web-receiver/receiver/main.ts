@@ -36,7 +36,8 @@ const preferences = storage.load(fragment);
 preferences.microphone = true;
 // [local PoC patch — not upstream] 部署级开关，读 localStorage，缺失时取本部署的默认值：
 //  - oxp.fixedGeometry  : 上报固定车机几何（默认 true）。设为 'false' 可回到上游"按客户端真实窗口上报"。
-//  - oxp.wirePlayback   : 线上把 SMART 报成 QUALITY 以拿到中继较大的抗抖动队列（默认 true）。
+//  （原 oxp.wirePlayback 已不存在：SMART 现在直接在 shared/playback.ts 里就是线上默认档，
+//    不要再在注释里留不存在的开关。）
 const deployFlag = (key: string, fallback: boolean): boolean => {
   try { const value = localStorage.getItem(key); return value === null ? fallback : value !== 'false'; } catch { return fallback; }
 };
@@ -51,7 +52,6 @@ const LATEST_ONLY = deployFlag('oxp.latestOnly', true);
 // [local PoC patch] 点击音效反馈（WebAudio 合成短促"嗒"，不需要音频文件）
 const TAP_SOUND = deployFlag('oxp.tapSound', true);
 // 遮罩期内容差分（像素比对）默认关：每帧 getImageData 会强制 GPU→CPU 同步，弱车机上足以拖慢触摸上报
-const TAP_DIFF = deployFlag('oxp.tapDiff', false);
 // [local PoC patch — option C] 点击后抑制关键帧请求（毫秒）。0 = 关，回到旧行为。
 // [local PoC patch] 静止画面不该被当成"卡住"：stall 阈值默认从 900ms 提到 1500ms
 const STALL_MS = (() => { try { const n = Number(localStorage['oxp.stallMs']); return Number.isFinite(n) && n >= 300 && n <= 10000 ? n : 1500; } catch { return 1500; } })();
@@ -730,7 +730,6 @@ async function start(): Promise<void> {
     worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
     worker.postMessage({ type: 'pacing', enabled: PRESENT_PACING, delayMs: PRESENT_PACING_DELAY } satisfies PageCommand);
     worker.postMessage({ type: 'latestOnly', enabled: LATEST_ONLY } satisfies PageCommand);
-    worker.postMessage({ type: 'tapDiff', enabled: TAP_DIFF } satisfies PageCommand);
     worker.postMessage({ type: 'tapKeySuppress', ms: TAP_KEY_SUPPRESS } satisfies PageCommand);
     worker.postMessage({ type: 'cornerFill', percent: CORNER_FILL } satisfies PageCommand);
     worker.postMessage({ type: 'stallMs', ms: STALL_MS } satisfies PageCommand);

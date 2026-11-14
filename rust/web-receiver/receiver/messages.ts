@@ -28,7 +28,6 @@ export type PageCommand =
   { type: 'restart' } | { type: 'pacing'; enabled: boolean; delayMs?: number }
   // [local PoC patch] 最新帧优先 + 点击清空积压
   | { type: 'latestOnly'; enabled: boolean }
-  | { type: 'tapDiff'; enabled: boolean }
   | { type: 'tapKeySuppress'; ms: number } |
   { type: 'cornerFill'; percent: number }
   | { type: 'stallMs'; ms: number }
@@ -59,7 +58,6 @@ export type WorkerNotice =
     // [local PoC patch] 展示节流诊断：实际延迟、出帧间隔、迟到比例
     latestOnly?: boolean;
     tapLatency?: { firstArrivalMs: number | null; firstDrawMs: number | null; frames: number; settleMs?: number; settleReason?: string; transitionMs?: number | null };
-    lastDiffRatio?: number | null;
     staleDropped?: number;
     tapKeysSuppressed?: number;
     pacingDiagnostics?: { enabled: boolean; delayMs: number; lateRatio: number; presentLatencyP50Ms: number | null; presentLatencyP90Ms: number | null; drawGapP50Ms: number | null; drawGapsMs: number[]; presentLatencyMs: number[] } };
