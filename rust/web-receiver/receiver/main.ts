@@ -57,7 +57,11 @@ const TAP_DIFF = deployFlag('oxp.tapDiff', false);
 const STALL_MS = (() => { try { const n = Number(localStorage['oxp.stallMs']); return Number.isFinite(n) && n >= 300 && n <= 10000 ? n : 1500; } catch { return 1500; } })();
 // [local PoC patch] CarPlay 画面自带的四角圆角要补掉的半径（占画面短边百分比，0=关）
 // 默认 4.2%：实测 CarPlay 748×540 下圆角半径约等于画面短边的 4.2%（≈32px@762）；3.3% 会留下一圈亮弧
-const CORNER_FILL = (() => { try { const n = Number(localStorage['oxp.cornerRadius']); return Number.isFinite(n) && n >= 0 && n <= 12 ? n : 4.2; } catch { return 4.2; } })();
+// [local PoC patch] 四角圆角补平：**默认关闭**。
+//  实测在桌面 Chromium 上能验，但用户实机（手机 Safari / 车机）上观感是"惨不忍睹"，
+//  说明 WebKit 的自画布镜像/裁剪渲染路径与 Chromium 不一致，不能假装已验证过。
+//  想试就显式开：localStorage['oxp.cornerRadius'] = 4.2（0~12，单位=画面短边百分比）
+const CORNER_FILL = (() => { try { const n = Number(localStorage['oxp.cornerRadius']); return Number.isFinite(n) && n > 0 && n <= 12 ? n : 0; } catch { return 0; } })();
 const TAP_KEY_SUPPRESS = (() => { try { const n = Number(localStorage['oxp.tapKeySuppress']); return Number.isFinite(n) && n >= 0 && n <= 10000 ? n : 1200; } catch { return 1200; } })();
 // 音频拼接处的淡入淡出（ms）：PCM 断点会造成"噼啪/爆破音"，2ms 淡入基本可消掉
 const AUDIO_FADE_MS = (() => { try { const n = Number(localStorage['oxp.audioFade']); return Number.isFinite(n) && n >= 0 && n <= 20 ? n : 2; } catch { return 2; } })();

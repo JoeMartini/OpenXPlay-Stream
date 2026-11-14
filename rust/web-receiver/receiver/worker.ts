@@ -369,7 +369,7 @@ function render(): void {
  *     = 画面短边的 4.2%。按 3.3% 猜会在弧线处留一圈亮边（"填了但不完整"）。
  *  2) 不要用"整块拉伸"去填：源块会取到附近的高光/亮部，补出来的角变成一道亮弧。
  */
-let cornerRadiusPct = 4.2;   // 实测：CarPlay 748×540 下圆角半径约为短边的 4.2%（≈32px）
+let cornerRadiusPct = 0;   // 默认关闭（见 main.ts 里 CORNER_FILL 的说明）；开启时实测半径约短边 4.2%
 function fillCorners(rect: { x: number; y: number; width: number; height: number }): void {
   const ctx = context;
   if (!ctx || cornerRadiusPct <= 0) return;
