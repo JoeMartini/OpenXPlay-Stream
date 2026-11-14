@@ -14,6 +14,7 @@ import { emptyVideoHold, holdingVideo, sameVideoFormat, videoHold, type HoldEven
 import type { AudioDebug, AudioBufferDebug, PageCommand, WorkerNotice } from './messages';
 import { audioCodecs, aacConfig, type AudioDecoderInstance } from '../shared/audio-codecs';
 import { cornerCenters } from './corners';
+import type { Rgb } from './corners';
 import type { AudioFormat, MicFormat } from '../protocol/json';
 const scope = self as DedicatedWorkerGlobalScope;
 const SCREEN = 0;
@@ -369,55 +370,72 @@ function render(): void {
  *     = 画面短边的 4.2%。按 3.3% 猜会在弧线处留一圈亮边（"填了但不完整"）。
  *  2) 不要用"整块拉伸"去填：源块会取到附近的高光/亮部，补出来的角变成一道亮弧。
  */
-let cornerRadiusPct = 0;   // 默认关闭（见 main.ts 里 CORNER_FILL 的说明）；开启时实测半径约短边 4.2%
+let cornerRadiusPct = 4.2;   // 圆角半径 = 画面短边 4.2%（实测 R≈32px@762）
+
+/** 四个角的补填色（用户口径：取圆角内侧像素的颜色，直接填）。 */
+let cornerColors: Rgb[] | null = null;
+let cornerColorsAt = 0;
+
+/** 一小块的平均色。 */
+function patchColor(ctx: OffscreenCanvasRenderingContext2D, x: number, y: number, size = 6): Rgb {
+  const px = Math.min(Math.max(0, Math.round(x)), Math.max(0, ctx.canvas.width - size));
+  const py = Math.min(Math.max(0, Math.round(y)), Math.max(0, ctx.canvas.height - size));
+  const data = ctx.getImageData(px, py, size, size).data;
+  let r = 0, g = 0, b = 0;
+  for (let i = 0; i < data.length; i += 4) { r += data[i]; g += data[i + 1]; b += data[i + 2]; }
+  const n = data.length / 4;
+  return [Math.round(r / n), Math.round(g / n), Math.round(b / n)];
+}
+
+/**
+ * 四个角各取"圆角内侧"那一小块的颜色。
+ * 取样点固定在弧的内侧一点（沿对角线 offset = R·0.414 + 6）——就是画面紧贴圆角处的颜色，
+ * 不做中位数、不挑最暗最亮、不搞镜像。用户要的就是这件事。
+ */
+function cornerFillColors(ctx: OffscreenCanvasRenderingContext2D, rect: { x: number; y: number; width: number; height: number }, radius: number): Rgb[] {
+  // 取样点是"离角落这么远"——不是"离圆心这么远"。弧上离角最近的距离是 R·0.414，
+  // 再加 6px 就是紧贴圆角内侧的那一块（实测 R=32 时为 19px）。
+  const inside = Math.round(radius * 0.414) + 6;
+  const corners: { x: number; y: number; sx: 1 | -1; sy: 1 | -1 }[] = [
+    { x: rect.x, y: rect.y, sx: 1, sy: 1 },                                              // 左上
+    { x: rect.x + rect.width - 1, y: rect.y, sx: -1, sy: 1 },                            // 右上
+    { x: rect.x, y: rect.y + rect.height - 1, sx: 1, sy: -1 },                           // 左下
+    { x: rect.x + rect.width - 1, y: rect.y + rect.height - 1, sx: -1, sy: -1 },         // 右下
+  ];
+  return corners.map(corner => patchColor(ctx, corner.x + corner.sx * inside, corner.y + corner.sy * inside));
+}
+
 function fillCorners(rect: { x: number; y: number; width: number; height: number }): void {
   const ctx = context;
   if (!ctx || cornerRadiusPct <= 0) return;
-  // 纯视觉修饰：任何异常都不许影响主渲染路径（出帧比好看重要），出错就整体关掉。
+  // 纯视觉修饰：任何异常都不许影响主渲染路径，出错就把功能整体关掉。
   try {
     const short = Math.min(rect.width, rect.height);
     const radius = Math.max(2, Math.round((short * cornerRadiusPct) / 100));
     if (radius * 2 >= short) return;
-    const over = Math.max(2, Math.round(radius * 0.25));
-    const square = radius + over;
-    const inner = Math.max(1, Math.round(radius * 0.85));
-    const rimSkip = Math.max(4, Math.round(radius * 0.25));
-    const canvasWidth = ctx.canvas.width, canvasHeight = ctx.canvas.height;
+    const now = performance.now();
+    if (!cornerColors || now - cornerColorsAt > 250) {
+      cornerColors = cornerFillColors(ctx, rect, radius);
+      cornerColorsAt = now;
+    }
+    // 方框向外多盖 4px、"不填的圆"向内收 6px：把圆角边缘那圈抗锯齿/高光细线也一起盖掉，
+    // 否则填完颜色对了、还留一条发丝般的弧线。
+    const square = radius + 4;
+    const inner = Math.max(1, radius - 6);
     const centers = cornerCenters(rect, radius);
-    const spots = centers.map(center => ({
-      x: center.sx > 0 ? center.cx - radius : center.cx + radius - square,
-      y: center.sy > 0 ? center.cy - radius : center.cy + radius - square,
-    }));
     for (let index = 0; index < centers.length; index++) {
-      const center = centers[index], spot = spots[index];
-      // 缺口形状：方形裁剪区 − 收缩后的圆（多盖掉边缘那圈抗锯齿高光）
-      const shape = () => {
-        ctx.beginPath();
-        ctx.rect(spot.x, spot.y, square, square);
-        ctx.arc(center.cx, center.cy, inner, 0, Math.PI * 2);
-        ctx.clip('evenodd');
-      };
-      // 用**镜像的真实画面**去补，而不是涂一块纯色。
-      // 纯色在"角落附近有亮色图标/文字"的界面上必然对不上（实测 TL/BR 偏差 96~122/255），
-      // 而镜像能沿着缺口边界把颜色和纹理连续地接过去，任何界面都成立。
+      const center = centers[index], color = cornerColors[index];
+      const x = center.sx > 0 ? center.cx - radius : center.cx + radius - square;
+      const y = center.sy > 0 ? center.cy - radius : center.cy + radius - square;
       ctx.save();
-      shape();
-      ctx.globalAlpha = 0.5;
-      // 镜像轴要往里挪开 rim 的宽度：CarPlay 屏幕边缘自带一圈亮边（浅蓝/高光），
-      // 贴着边缘镜像会把那圈亮边复制进角落，看起来像又长出一条亮弧。
-      ctx.translate(2 * (center.cx + rimSkip), 0);
-      ctx.scale(-1, 1);
-      ctx.drawImage(ctx.canvas, spot.x, spot.y, square, square, spot.x, spot.y, square, square);
-      ctx.restore();
-      ctx.save();
-      shape();
-      ctx.globalAlpha = 0.5;
-      ctx.translate(0, 2 * (center.cy + rimSkip));
-      ctx.scale(1, -1);
-      ctx.drawImage(ctx.canvas, spot.x, spot.y, square, square, spot.x, spot.y, square, square);
+      ctx.beginPath();
+      ctx.rect(x, y, square, square);
+      ctx.arc(center.cx, center.cy, inner, 0, Math.PI * 2);   // 方形减一个圆 = 缺角
+      ctx.clip('evenodd');
+      ctx.fillStyle = `rgb(${color[0]},${color[1]},${color[2]})`;
+      ctx.fillRect(x, y, square, square);
       ctx.restore();
     }
-    void canvasWidth; void canvasHeight;
   } catch { cornerRadiusPct = 0; }
 }
 let tapDiffEnabled = false;   // 默认关：每帧 getImageData 会强制 GPU→CPU 同步，弱车机上足以拖慢触摸上报
