@@ -13,6 +13,7 @@ import { Presenter } from '../shared/pacing';
 import { emptyVideoHold, holdingVideo, sameVideoFormat, videoHold, type HoldEvent } from './video-hold';
 import type { AudioDebug, AudioBufferDebug, PageCommand, WorkerNotice } from './messages';
 import { audioCodecs, aacConfig, type AudioDecoderInstance } from '../shared/audio-codecs';
+import { cornerCenters } from './corners';
 import type { AudioFormat, MicFormat } from '../protocol/json';
 const scope = self as DedicatedWorkerGlobalScope;
 const SCREEN = 0;
@@ -366,37 +367,13 @@ function render(): void {
  * 两处实测教训（都是踩过的坑，别再改回去）：
  *  1) 半径不能猜：弧上离角落最近的像素约 13.5px、沿两条边切到 31px ⇒ 真实半径 ≈ 32px
  *     = 画面短边的 4.2%。按 3.3% 猜会在弧线处留一圈亮边（"填了但不完整"）。
- *  2) 不要用"自拷贝拉伸"去填：源块会取到附近的高光/亮部，补出来的角变成一道亮弧，比原来更丑。
- *     改成取「紧贴补填环内侧」的一小块平均色，纯色填充，接缝自然。
+ *  2) 不要用"整块拉伸"去填：源块会取到附近的高光/亮部，补出来的角变成一道亮弧。
  */
-let cornerRadiusPct = 4.2;   // 实测：CarPlay 748×480/540 下圆角半径约为短边的 4.2%
-/** 四个角各自的补填色（每 500ms 采样一次，采样是同步读回，绝不能每帧做）。 */
-let cornerColors: [number, number, number][] | null = null;
-let cornerColorsAt = 0;
-function cornerFillColors(ctx: OffscreenCanvasRenderingContext2D, rect: { x: number; y: number; width: number; height: number }, radius: number): [number, number, number][] {
-  const inner = Math.max(1, Math.round(radius * 0.85));
-  const probes: [number, number][] = [
-    [rect.x + inner + 2, rect.y + inner + 2],
-    [rect.x + rect.width - inner - 6, rect.y + inner + 2],
-    [rect.x + inner + 2, rect.y + rect.height - inner - 6],
-    [rect.x + rect.width - inner - 6, rect.y + rect.height - inner - 6],
-  ];
-  const out: [number, number, number][] = [];
-  for (const [px, py] of probes) {
-    const x = Math.min(Math.max(0, Math.round(px)), Math.max(0, ctx.canvas.width - 4));
-    const y = Math.min(Math.max(0, Math.round(py)), Math.max(0, ctx.canvas.height - 4));
-    const data = ctx.getImageData(x, y, 4, 4).data;
-    let r = 0, g = 0, b = 0;
-    for (let i = 0; i < data.length; i += 4) { r += data[i]; g += data[i + 1]; b += data[i + 2]; }
-    const n = data.length / 4;
-    out.push([Math.round(r / n), Math.round(g / n), Math.round(b / n)]);
-  }
-  return out;
-}
+let cornerRadiusPct = 4.2;   // 实测：CarPlay 748×540 下圆角半径约为短边的 4.2%（≈32px）
 function fillCorners(rect: { x: number; y: number; width: number; height: number }): void {
   const ctx = context;
   if (!ctx || cornerRadiusPct <= 0) return;
-  // 这是纯视觉修饰：任何异常都不许影响主渲染路径（出帧比好看重要），出错就整体关掉。
+  // 纯视觉修饰：任何异常都不许影响主渲染路径（出帧比好看重要），出错就整体关掉。
   try {
     const short = Math.min(rect.width, rect.height);
     const radius = Math.max(2, Math.round((short * cornerRadiusPct) / 100));
@@ -404,26 +381,43 @@ function fillCorners(rect: { x: number; y: number; width: number; height: number
     const over = Math.max(2, Math.round(radius * 0.25));
     const square = radius + over;
     const inner = Math.max(1, Math.round(radius * 0.85));
-    const now = performance.now();
-    if (!cornerColors || now - cornerColorsAt > 500) { cornerColors = cornerFillColors(ctx, rect, radius); cornerColorsAt = now; }
-    const X = rect.x, Y = rect.y, Wd = rect.width, Ht = rect.height;
-    const spots = [
-      { x: X, y: Y, cx: X + radius, cy: Y + radius },
-      { x: X + Wd - square, y: Y, cx: X + Wd - radius, cy: Y + radius },
-      { x: X, y: Y + Ht - square, cx: X + radius, cy: Y + Ht - radius },
-      { x: X + Wd - square, y: Y + Ht - square, cx: X + Wd - radius, cy: Y + Ht - radius },
-    ];
-    for (let i = 0; i < spots.length; i++) {
-      const c = spots[i], color = cornerColors[i] ?? cornerColors[0];
+    const rimSkip = Math.max(4, Math.round(radius * 0.25));
+    const canvasWidth = ctx.canvas.width, canvasHeight = ctx.canvas.height;
+    const centers = cornerCenters(rect, radius);
+    const spots = centers.map(center => ({
+      x: center.sx > 0 ? center.cx - radius : center.cx + radius - square,
+      y: center.sy > 0 ? center.cy - radius : center.cy + radius - square,
+    }));
+    for (let index = 0; index < centers.length; index++) {
+      const center = centers[index], spot = spots[index];
+      // 缺口形状：方形裁剪区 − 收缩后的圆（多盖掉边缘那圈抗锯齿高光）
+      const shape = () => {
+        ctx.beginPath();
+        ctx.rect(spot.x, spot.y, square, square);
+        ctx.arc(center.cx, center.cy, inner, 0, Math.PI * 2);
+        ctx.clip('evenodd');
+      };
+      // 用**镜像的真实画面**去补，而不是涂一块纯色。
+      // 纯色在"角落附近有亮色图标/文字"的界面上必然对不上（实测 TL/BR 偏差 96~122/255），
+      // 而镜像能沿着缺口边界把颜色和纹理连续地接过去，任何界面都成立。
       ctx.save();
-      ctx.beginPath();
-      ctx.rect(c.x, c.y, square, square);
-      ctx.arc(c.cx, c.cy, inner, 0, Math.PI * 2);   // 方形减去这个圆 = 要补的缺角环
-      ctx.clip('evenodd');
-      ctx.fillStyle = `rgb(${color[0]},${color[1]},${color[2]})`;
-      ctx.fillRect(c.x, c.y, square, square);
+      shape();
+      ctx.globalAlpha = 0.5;
+      // 镜像轴要往里挪开 rim 的宽度：CarPlay 屏幕边缘自带一圈亮边（浅蓝/高光），
+      // 贴着边缘镜像会把那圈亮边复制进角落，看起来像又长出一条亮弧。
+      ctx.translate(2 * (center.cx + rimSkip), 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(ctx.canvas, spot.x, spot.y, square, square, spot.x, spot.y, square, square);
+      ctx.restore();
+      ctx.save();
+      shape();
+      ctx.globalAlpha = 0.5;
+      ctx.translate(0, 2 * (center.cy + rimSkip));
+      ctx.scale(1, -1);
+      ctx.drawImage(ctx.canvas, spot.x, spot.y, square, square, spot.x, spot.y, square, square);
       ctx.restore();
     }
+    void canvasWidth; void canvasHeight;
   } catch { cornerRadiusPct = 0; }
 }
 let tapDiffEnabled = false;   // 默认关：每帧 getImageData 会强制 GPU→CPU 同步，弱车机上足以拖慢触摸上报

@@ -370,10 +370,12 @@ function statistics(message: Extract<WorkerNotice, { type: 'stats' }>): void {
     const streams = message.audio.length;
     const packets = message.audio.reduce((n, a) => n + a.packets, 0);
     audioDiag = `声音诊断 ctx=${ctx} 流=${streams} 包=${packets} 开关=${preferences.sound ? '开' : '关'}`;
-    if (uiState === 'playing') element('subline').textContent = audioDiag;
+    // 注意：不能写进状态卡的 subline —— 画面在播时那张卡是 hidden 的，写进去等于没写（
+    // 之前就是这么写的，所以"从来没有见过那行字"）。要写到用户真会打开的地方：设置→声音 页。
+    element('audio-diag').textContent = audioDiag;
   } catch { }
   if (debug.hidden) return;
-  const rows: [string, unknown][] = [['Protocol', protocolState], ['Video', `${videoWidth} × ${videoHeight}`],
+  const rows: [string, unknown][] = [['声音诊断', audioDiag], ['Protocol', protocolState], ['Video', `${videoWidth} × ${videoHeight}`],
     ['Rendered / dropped / skipped', `${message.stats.rendered} / ${message.stats.dropped} / ${message.skipped}`],
     ['Decoded / shown (fps)', `${message.stats.decoderOutputPerSecond?.toFixed(1) ?? '—'} / ${message.stats.renderedFps?.toFixed(1) ?? '—'}`],
     ['Decoded drops: superseded / late / reset / inactive', `${message.stats.renderSupersededFrames ?? 0} / ${message.stats.renderLateFrames ?? 0} / ${message.stats.renderResetFrames ?? 0} / ${message.stats.renderInactiveFrames ?? 0}`],
