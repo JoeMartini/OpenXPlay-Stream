@@ -98,10 +98,18 @@ export class JitterBuffer {
    * [maxTargetMs] bounds the adaptive target. Speech keeps the low-latency 20 ms creep up to 300 ms; a
    * larger bound (buffered media) also covers the observed arrival gap at once.
    */
+  // [local PoC patch] 媒体流缓冲地板：实测手机侧音频到达有 250–540 ms 的空档（`seqGapMax` 30–68 包），
+  // 而 decay 每 10 s 会把 target 拉回 250 ms ⇒ 一遇空档必欠载（听感「断一下」），
+  // 紧接着补发的批次又超过 target+200 ⇒ `trim()` 丢样本（听感「一小段快进」）。
+  // 媒体地板抬到 500 ms 并把 decay 放慢到 30 s：用 0.5 s 延迟换「不欠载、不丢样本」。
+  private readonly floorMs: number;
+  private readonly decayIntervalMs: number;
   constructor(readonly rate: number, readonly channels: number, readonly maxTargetMs = 300, fadeMs = 0) {
-    // [local PoC patch — not upstream] 媒体流（maxTargetMs > 300）直接从 250ms 起步，
-    // 不用靠"先欠载再爬升"去摸到足够的缓冲；欠载时一次加 100ms，安静期每秒退得慢一些。
-    if (maxTargetMs > 300) this.targetMs = 250;
+    // [local PoC patch — not upstream] 媒体流（maxTargetMs > 300）直接从 500ms 起步，
+    // 不用靠"先欠载再爬升"去摸到足够的缓冲；欠载时一次加 100ms，安静期退得慢一些。
+    this.floorMs = maxTargetMs > 300 ? 500 : 80;
+    this.decayIntervalMs = maxTargetMs > 300 ? 30000 : 10000;
+    if (maxTargetMs > 300) this.targetMs = this.floorMs;
     // Media also holds one more batch above the target (see trim), so its storage covers target + 1.2 s.
     this.capacity = Math.ceil(rate * (maxTargetMs > 300 ? (maxTargetMs + 1200) / 1000 : 0.5));
     this.planes = Array.from({ length: channels }, () => new Float32Array(this.capacity));
@@ -140,9 +148,10 @@ export class JitterBuffer {
   private gapCover(margin: number): number { return this.maxTargetMs > 300 ? this.peakGapMs * margin : 0; }
   mix(output: Float32Array[]): void {
     this.elapsedMs += output[0].length / this.rate * 1000;
-    if (!this.ended && this.elapsedMs - this.quietSinceMs >= 10000) {
-      this.peakGapMs *= 0.75;
-      this.targetMs = Math.max(this.maxTargetMs > 300 ? 250 : 80, this.targetMs - (this.maxTargetMs > 300 ? 20 : 10), Math.min(this.maxTargetMs, this.gapCover(1.1)));
+    if (!this.ended && this.elapsedMs - this.quietSinceMs >= this.decayIntervalMs) {
+      // [local PoC patch] 媒体流只在 30 s 才退一次、且不低于 floorMs（500 ms）。
+      this.peakGapMs *= this.maxTargetMs > 300 ? 0.9 : 0.75;
+      this.targetMs = Math.max(this.floorMs, this.targetMs - (this.maxTargetMs > 300 ? 20 : 10), Math.min(this.maxTargetMs, this.gapCover(1.1)));
       this.quietSinceMs = this.elapsedMs; this.trim();
     }
     if (!this.playing && (this.bufferedMs >= this.targetMs || (this.ended && this.frames > 0))) { this.playing = true; if (this.fadeFrames) this.fadeRemaining = this.fadeFrames; }
