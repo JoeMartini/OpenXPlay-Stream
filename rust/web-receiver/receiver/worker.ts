@@ -55,7 +55,22 @@ const pending = new Map<number, { submittedUs: bigint; relayUs: bigint }[]>();
 const pings = new Map<string, bigint>();
 let audioPort: MessagePort | null = null, micPort: MessagePort | null = null;
 let audioBufferedMs: number | null = null, audioUnderruns = 0;
-interface AudioStream { format: AudioFormat; run: number; decoder?: AudioDecoderInstance }
+interface AudioStream { format: AudioFormat; run: number; decoder?: AudioDecoderInstance; lastPts?: bigint }
+
+// [local PoC patch] 按 RTP 时间戳（同一采样率下 ticks 就等于采样数）算出这一包之前缺了多少采样。
+// 返回 0 表示连续/无法判断；返回正数表示要补这么多静音。
+// 边界：回绕或重开（delta <= 0）、以及 > 2 s 的“缺口”（真暂停）都不补。
+function audioGapFrames(entry: AudioStream, pts: bigint, frames: number, rate: number): number {
+  const previous = entry.lastPts;
+  entry.lastPts = pts;
+  if (previous === undefined) return 0;
+  const delta = Number(pts - previous);
+  if (!Number.isFinite(delta) || delta <= 0) return 0;
+  const missing = delta - frames;
+  if (missing <= rate / 200) return 0;          // < 5 ms：不值得补，免得把抖动当缺口
+  if (missing > rate * 2) return 0;             // 真暂停，不是丢包
+  return Math.round(missing);
+}
 const audioStreams = new Map<number, AudioStream>();
 const endingAudio = new Set<AudioStream>();
 let audioRun = 0, audioGeneration = 0;
@@ -176,8 +191,16 @@ function audioPacket(stream: number, payload: Uint8Array, ptsUs: bigint): void {
   if (f.codec === 'PCM_S16LE') {
     if (payload.length % (f.channels * 2)) return;
     const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-    const planes = Array.from({ length: f.channels }, (_, c) => Float32Array.from({ length: payload.length / (f.channels * 2) },
+    const frames = payload.length / (f.channels * 2);
+    const planes = Array.from({ length: f.channels }, (_, c) => Float32Array.from({ length: frames },
       (_, i) => view.getInt16((i * f.channels + c) * 2, true) / 32768));
+    // [local PoC patch] 手机→中继实测有 3.7–5.4% 音频包缺失（在 oxpusb0 线路上就已经缺，
+    // 内核 rcvbuf 与读循环都无丢包计数）。直接跳到新时间戳会让抖动缓冲的时基断裂，
+    // 听感就是“断一下 / 一小段快进 / 爆破音”。按 RTP 时间戳（= 采样数）把缺口补成静音，
+    // 时基就连续了：没有内容被跳过，也就没有快进。
+    const missing = audioGapFrames(entry, ptsUs, frames, f.sampleRate);
+    if (missing > 0) pcm(stream, entry, f.sampleRate,
+      Array.from({ length: f.channels }, () => new Float32Array(missing)));
     pcm(stream, entry, f.sampleRate, planes);
   // Phones deliver buffered audio in Wi-Fi batches of ~20 packets (0.4 s); a 12-packet cap dropped a third of the
   // music (2026-10-15 Pi test). 96 AAC packets are about 2 s, beyond the 1 s CarPlay latency allowance.
