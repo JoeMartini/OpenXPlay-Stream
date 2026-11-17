@@ -30,6 +30,10 @@ export default defineConfig({
     } },
   }],
   worker: { format: 'es' },
-  build: { outDir: 'dist', rollupOptions: { input: { receiver: 'receiver/index.html', probe: 'probe/index.html' } } },
+  // [local PoC patch — not upstream] emptyOutDir: false —— 别在每次构建时清空 dist。
+  // 默认会清空，于是**上一次构建的 worker/主 bundle 立刻消失**；此时任何还在跑旧主 bundle 的页面
+  // （车机浏览器缓存了带 hash 的旧文件）就取不到自己的 worker chunk ⇒ 一直停在"请开启中继设备"面板
+  // 并反复重连（日志里 1006/1001 交替）。保留旧产物后，旧页面能继续启动，再靠版本自愈平滑换新。
+  build: { outDir: 'dist', emptyOutDir: false, rollupOptions: { input: { receiver: 'receiver/index.html', probe: 'probe/index.html' } } },
   test: { environment: 'node', include: ['tests/**/*.test.ts'] },
 });
