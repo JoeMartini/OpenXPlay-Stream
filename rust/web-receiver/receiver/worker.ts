@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Created by riko chen on 2026-10-14
 
-import { videoDecoderConfig } from './video-config';
+import { HARDWARE_PREFERENCE, videoDecoderConfig } from './video-config';
 import { effectiveFrameRate } from './frame-rate';
 import { BinaryKind, GAP, KEYFRAME, decodeBinary, encodeBinary, encodeTouch } from '../protocol/binary';
 import { parseMessage, type Hello, type JsonMessage, type PlaybackMode, type VideoFormat, type Stats } from '../protocol/json';
@@ -510,10 +510,17 @@ async function configureFormat(next: VideoFormat): Promise<void> {
   const fence = generation;
   try {
     if (typeof VideoDecoder === 'undefined') throw new Error('WebCodecs is unavailable');
-    const candidate = videoDecoderConfig(next);
-    const result = await VideoDecoder.isConfigSupported(candidate);
-    if (fence !== generation) return;
-    if (!result.supported) throw new Error(`Unsupported codec ${next.codecString}`);
+    // [local PoC patch — not upstream] 先要硬件解码；宿主真的没有硬件解码器时才退到软件。
+    // 这里在 Worker 里，拿不到 localStorage，所以固定走探测顺序（主线程不需要传参）。
+    let candidate: VideoDecoderConfig | null = null, result: VideoDecoderSupport | null = null;
+    for (const acceleration of HARDWARE_PREFERENCE) {
+      const attempt = videoDecoderConfig(next, acceleration);
+      const support = await VideoDecoder.isConfigSupported(attempt);
+      if (fence !== generation) return;
+      if (support.supported) { candidate = attempt; result = support; break; }
+    }
+    if (!candidate || !result) throw new Error(`Unsupported codec ${next.codecString}`);
+    notice({ type: 'status', text: `decoder ${candidate.hardwareAcceleration} ${next.codecString} ${next.width}x${next.height}` });
     config = result.config ?? candidate; startDecoder(); keyframe();
   } catch (e) { if (fence === generation) notice({ type: 'status', text: String(e) }); }
 }
