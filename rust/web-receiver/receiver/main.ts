@@ -821,3 +821,33 @@ async function start(): Promise<void> {
   } finally { starting = false; }
 }
 void start().catch(() => setState('error'));
+
+/** [local PoC patch — not upstream] 版本自愈：中继换了产物后，正在跑的旧页面自己换新代码。
+ *  背景：每次重建 dist 之后旧页面还在跑老 bundle，得靠人手动加 ?r=… 绕缓存。
+ *  做法：用 `cache: 'no-store'` 拉一次自己的 HTML（服务器对 HTML 已发 no-store），把里面引用的
+ *  `assets/receiver-*.js` 与正在跑的那个比较；不一致就 reload 一次，并用 sessionStorage 记住
+ *  已针对哪个版本 reload 过，避免来回刷新。中继重启期间 fetch 会失败，忽略即可。 */
+const runningBundle = (): string | null => {
+  for (const el of Array.from(document.scripts)) {
+    const m = /assets\/(receiver-[A-Za-z0-9_-]+\.js)/.exec(el.src || '');
+    if (m) return m[1];
+  }
+  return null;
+};
+async function selfUpdate(intervalMs = 120000): Promise<void> {
+  const tick = async (): Promise<void> => {
+    try {
+      const mine = runningBundle();
+      if (!mine) return;
+      const response = await fetch(location.pathname, { cache: 'no-store' });
+      if (!response.ok) return;
+      const m = /assets\/(receiver-[A-Za-z0-9_-]+\.js)/.exec(await response.text());
+      if (!m || m[1] === mine) return;
+      try { if (sessionStorage.getItem('oxp.bundle') === m[1]) return; sessionStorage.setItem('oxp.bundle', m[1]); } catch { }
+      location.reload();
+    } catch { /* 中继重启中：下一次再试 */ }
+  };
+  await tick();
+  setInterval(() => void tick(), intervalMs);
+}
+void selfUpdate();
