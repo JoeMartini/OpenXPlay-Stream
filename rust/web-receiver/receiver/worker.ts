@@ -55,21 +55,33 @@ const pending = new Map<number, { submittedUs: bigint; relayUs: bigint }[]>();
 const pings = new Map<string, bigint>();
 let audioPort: MessagePort | null = null, micPort: MessagePort | null = null;
 let audioBufferedMs: number | null = null, audioUnderruns = 0;
-interface AudioStream { format: AudioFormat; run: number; decoder?: AudioDecoderInstance; lastPts?: bigint }
+interface AudioStream { format: AudioFormat; run: number; decoder?: AudioDecoderInstance;
+  lastTsFrames?: { ts: number; frames: number }; unitPerSample?: number }
 
-// [local PoC patch] 按 RTP 时间戳（同一采样率下 ticks 就等于采样数）算出这一包之前缺了多少采样。
-// 返回 0 表示连续/无法判断；返回正数表示要补这么多静音。
-// 边界：回绕或重开（delta <= 0）、以及 > 2 s 的“缺口”（真暂停）都不补。
-function audioGapFrames(entry: AudioStream, pts: bigint, frames: number, rate: number): number {
-  const previous = entry.lastPts;
-  entry.lastPts = pts;
-  if (previous === undefined) return 0;
-  const delta = Number(pts - previous);
-  if (!Number.isFinite(delta) || delta <= 0) return 0;
-  const missing = delta - frames;
-  if (missing <= rate / 200) return 0;          // < 5 ms：不值得补，免得把抖动当缺口
-  if (missing > rate * 2) return 0;             // 真暂停，不是丢包
-  return Math.round(missing);
+// [local PoC patch — not upstream] 手机→中继实测稳定缺 3% 音频包（oxpusb0 线路级，
+// 宿主所有计数器都干净）。缺口处不补东西，抖动缓冲的时基就会断裂，
+// 听感是“断一下 / 一小段快进 / 爆破音”。这里按时间戳把缺口补成等长静音。
+//
+// 单位不假设：上游 header.ptsUs 实际可能是 RTP 时间戳（48 kHz 计数），也可能被当成微秒，
+// 中继转 Opus 后又是解码输出的 timestamp。所以先测一个“正常连续包”的时间差与帧数之比，
+// 认出来再换算；认不出来就不动（宁可不补也不补错）。
+function audioGapSamples(entry: AudioStream, ts: number, frames: number, rate: number): number {
+  const previous = entry.lastTsFrames;
+  entry.lastTsFrames = { ts, frames };
+  if (!previous || !Number.isFinite(ts) || frames <= 0) return 0;
+  const delta = ts - previous.ts;
+  if (delta <= 0) return 0;                                   // 回绕 / 流重开
+  if (entry.unitPerSample === undefined) {
+    const ratio = delta / previous.frames;
+    if (ratio > 0.9 && ratio < 1.1) entry.unitPerSample = 1;                  // 计数 == 采样
+    else if (ratio > 10 && ratio < 40) entry.unitPerSample = 1e6 / rate;      // 微秒
+    else return 0;
+  }
+  const unit = entry.unitPerSample;
+  const missing = Math.round((delta - previous.frames * unit) / unit);
+  if (missing <= rate / 200) return 0;                        // < 5 ms：抖动，不当缺口
+  if (missing > rate * 2) return 0;                           // > 2 s：真暂停，不补
+  return missing;
 }
 const audioStreams = new Map<number, AudioStream>();
 const endingAudio = new Set<AudioStream>();
@@ -79,7 +91,7 @@ const audioDebug = new Map<number, AudioDebug & { arrivalAt?: number; outputAt?:
 function audioCounter(stream: number): AudioDebug & { arrivalAt?: number; outputAt?: number } {
   let counters = audioDebug.get(stream);
   if (!counters) {
-    counters = { stream, packets: 0, maxArrivalGapMs: 0, decoderOutputs: 0, maxDecoderOutputGapMs: 0 };
+    counters = { stream, packets: 0, maxArrivalGapMs: 0, decoderOutputs: 0, maxDecoderOutputGapMs: 0, gapFills: 0, gapFillMs: 0 };
     audioDebug.set(stream, counters);
   }
   return counters;
@@ -167,6 +179,17 @@ function audioFormat(stream: number, format: AudioFormat | null): void {
             const planes = Array.from({ length: data.numberOfChannels }, (_, planeIndex) => {
               const plane = new Float32Array(data.numberOfFrames); data.copyTo(plane, { planeIndex, format: 'f32-planar' }); return plane;
             });
+            // [local PoC patch] 转码/压缩路径同样要补缺口：中继默认 OXP_TRANSCODE_OPUS=1，
+            // 浏览器实际收的是 Opus，只改 PCM 分支等于没改。
+            const missing = data.timestamp === undefined ? 0
+              : audioGapSamples(entry, data.timestamp, data.numberOfFrames, data.sampleRate);
+            if (missing > 0) {
+              const counters = audioCounter(stream);
+              counters.gapFills = (counters.gapFills ?? 0) + 1;
+              counters.gapFillMs = (counters.gapFillMs ?? 0) + missing / data.sampleRate * 1000;
+              pcm(stream, entry, data.sampleRate,
+                Array.from({ length: data.numberOfChannels }, () => new Float32Array(missing)));
+            }
             pcm(stream, entry, data.sampleRate, planes);
           } finally { data.close(); }
         },
@@ -198,9 +221,13 @@ function audioPacket(stream: number, payload: Uint8Array, ptsUs: bigint): void {
     // 内核 rcvbuf 与读循环都无丢包计数）。直接跳到新时间戳会让抖动缓冲的时基断裂，
     // 听感就是“断一下 / 一小段快进 / 爆破音”。按 RTP 时间戳（= 采样数）把缺口补成静音，
     // 时基就连续了：没有内容被跳过，也就没有快进。
-    const missing = audioGapFrames(entry, ptsUs, frames, f.sampleRate);
-    if (missing > 0) pcm(stream, entry, f.sampleRate,
-      Array.from({ length: f.channels }, () => new Float32Array(missing)));
+    const missing = audioGapSamples(entry, Number(ptsUs), frames, f.sampleRate);
+    if (missing > 0) {
+      counters.gapFills = (counters.gapFills ?? 0) + 1;
+      counters.gapFillMs = (counters.gapFillMs ?? 0) + missing / f.sampleRate * 1000;
+      pcm(stream, entry, f.sampleRate,
+        Array.from({ length: f.channels }, () => new Float32Array(missing)));
+    }
     pcm(stream, entry, f.sampleRate, planes);
   // Phones deliver buffered audio in Wi-Fi batches of ~20 packets (0.4 s); a 12-packet cap dropped a third of the
   // music (2026-10-15 Pi test). 96 AAC packets are about 2 s, beyond the 1 s CarPlay latency allowance.
@@ -880,8 +907,8 @@ const statsTimer = setInterval(() => {
     renderLatencyP50Ms: percentile(renderSamples, 0.5), renderLatencyP95Ms: percentile(renderSamples, 0.95), renderDepth: queueDepth,
     audioBufferedMs, audioUnderruns, type: 'stats', screen: SCREEN, decodeMs, decodeQueue: decoder?.decodeQueueSize ?? 0,
     dropped, rendered, decodedLatencyMs, renderedLatencyMs, clockOffsetUs: offsetUs?.toString() ?? null, rttUs: rttUs?.toString() ?? null };
-  const audio = [...audioDebug.values()].map(({ stream, packets, maxArrivalGapMs, decoderOutputs, maxDecoderOutputGapMs }) =>
-    ({ stream, packets, maxArrivalGapMs, decoderOutputs, maxDecoderOutputGapMs }));
+  const audio = [...audioDebug.values()].map(({ stream, packets, maxArrivalGapMs, decoderOutputs, maxDecoderOutputGapMs, gapFills, gapFillMs }) =>
+    ({ stream, packets, maxArrivalGapMs, decoderOutputs, maxDecoderOutputGapMs, gapFills, gapFillMs }));
   for (const counters of audioDebug.values()) {
     counters.packets = 0; counters.maxArrivalGapMs = 0; counters.decoderOutputs = 0; counters.maxDecoderOutputGapMs = 0;
   }

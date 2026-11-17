@@ -9,6 +9,8 @@ export interface AudioBufferDebug {
 }
 export interface AudioDebug {
   stream: number; packets: number; maxArrivalGapMs: number; decoderOutputs: number; maxDecoderOutputGapMs: number;
+  // [local PoC patch — not upstream] 缺口补静音的实绩：次数与总时长，用来证明补静音真的在跑
+  gapFills?: number; gapFillMs?: number;
 }
 export type PageCommand =
   import('../protocol/json').DisplaySettings | import('../protocol/json').FullscreenExit |
