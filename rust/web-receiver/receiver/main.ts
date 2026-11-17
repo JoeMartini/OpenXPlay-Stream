@@ -61,9 +61,8 @@ const STALL_MS = (() => { try { const n = Number(localStorage['oxp.stallMs']); r
 //  半径 = 画面短边 4.2%（实测 R≈32px@762）；0 关闭，夹取 0~12。
 const CORNER_FILL = (() => { try { const n = Number(localStorage['oxp.cornerRadius']); return Number.isFinite(n) && n >= 0 && n <= 12 ? n : 4.2; } catch { return 4.2; } })();
 const TAP_KEY_SUPPRESS = (() => { try { const n = Number(localStorage['oxp.tapKeySuppress']); return Number.isFinite(n) && n >= 0 && n <= 10000 ? n : 1200; } catch { return 1200; } })();
-// 音频拼接处的淡入淡出（ms）：PCM 断点会造成"噼啪/爆破音"，2ms 淡入基本可消掉；
-// [local PoC patch] 手机侧持续丢音频包（3.7–5.4%）后接缝变多，实测 2ms 仍有爆破音，默认提到 6ms
-const AUDIO_FADE_MS = (() => { try { const n = Number(localStorage['oxp.audioFade']); return Number.isFinite(n) && n >= 0 && n <= 20 ? n : 6; } catch { return 6; } })();
+// 音频拼接处的淡入淡出（ms）：PCM 断点会造成"噼啪/爆破音"，2ms 淡入基本可消掉
+const AUDIO_FADE_MS = (() => { try { const n = Number(localStorage['oxp.audioFade']); return Number.isFinite(n) && n >= 0 && n <= 20 ? n : 2; } catch { return 2; } })();
 // [local PoC patch] 点击后全屏遮罩 + 转菊花，遮住转场卡顿（时长可调，默认 1500ms）
 const TAP_MASK = deployFlag('oxp.tapMask', true);
 // 遮罩时长改为**自动判定**：worker 检测到画面稳定（连续无新帧）就收起；
