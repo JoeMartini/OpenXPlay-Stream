@@ -372,10 +372,7 @@ function statistics(message: Extract<WorkerNotice, { type: 'stats' }>): void {
     const ctx = audioContext?.state ?? 'none';
     const streams = message.audio.length;
     const packets = message.audio.reduce((n, a) => n + a.packets, 0);
-    // [local PoC patch] 补静音实绩：证明缺口处理在跑（手机→中继稳定缺 3% 音频包）
-    const fills = message.audio.reduce((n, a) => n + (a.gapFills ?? 0), 0);
-    const fillMs = message.audio.reduce((n, a) => n + (a.gapFillMs ?? 0), 0);
-    audioDiag = `声音诊断 ctx=${ctx} 流=${streams} 包=${packets} 补静音=${fills}次/${fillMs.toFixed(0)}ms 开关=${preferences.sound ? '开' : '关'}`;
+    audioDiag = `声音诊断 ctx=${ctx} 流=${streams} 包=${packets} 开关=${preferences.sound ? '开' : '关'}`;
     // 注意：不能写进状态卡的 subline —— 画面在播时那张卡是 hidden 的，写进去等于没写（
     // 之前就是这么写的，所以"从来没有见过那行字"）。要写到用户真会打开的地方：设置→声音 页。
     element('audio-diag').textContent = audioDiag;

@@ -5,9 +5,6 @@
 export interface AudioConfig { codec: string; sampleRate: number; numberOfChannels: number; description?: Uint8Array }
 export interface DecodedAudio {
   numberOfChannels: number; numberOfFrames: number; sampleRate: number;
-  // [local PoC patch — not upstream] 真实 AudioData 带 timestamp（= 输入 EncodedAudioChunk 的时间戳），
-  // 缺口补静音要用它做时基；类型里补上，缺失时不补。
-  timestamp?: number;
   copyTo(destination: Float32Array, options: { planeIndex: number; format: 'f32-planar' }): void;
   close(): void;
 }

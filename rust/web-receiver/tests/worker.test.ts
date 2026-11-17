@@ -201,9 +201,7 @@ it('flushes delayed AAC output before end, preserves a successor, and keeps diag
     streams: [{ stream: 1, run, minBufferedMs: 2, maxBufferedMs: 200, targetMs: 100 }] } });
   await vi.advanceTimersByTimeAsync(1000);
   const report = scope.postMessage.mock.calls.map(([m]) => m).find(m => m.type === 'stats');
-  expect(report.audio).toEqual([{ stream: 1, packets: 2, maxArrivalGapMs: 25, decoderOutputs: 2, maxDecoderOutputGapMs: 30,
-    // [local PoC patch] 缺口补静音的计数也跟着 stats 一起上报
-    gapFills: 0, gapFillMs: 0 }]);
+  expect(report.audio).toEqual([{ stream: 1, packets: 2, maxArrivalGapMs: 25, decoderOutputs: 2, maxDecoderOutputGapMs: 30 }]);
   expect(report.audioBuffers[0]).toMatchObject({ minBufferedMs: 2, maxBufferedMs: 200, targetMs: 100 });
   const wire = socket.json().find((m: any) => m.type === 'stats') as any;
   expect(wire.audioBufferedMs).toBe(80); expect(wire.audioUnderruns).toBe(1);
