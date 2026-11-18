@@ -3,6 +3,7 @@
 // Created by riko chen on 2026-10-27
 
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use std::{error::Error, io};
 
@@ -21,8 +22,27 @@ impl WriteProgress {
     }
     pub(crate) fn timed_out(&self, now: Instant) -> bool {
         self.0
-            .is_some_and(|start| now.duration_since(start) >= Duration::from_secs(5))
+            .is_some_and(|start| now.duration_since(start) >= write_stall_timeout())
     }
+}
+
+/// [local PoC patch — not upstream] 写进展超时可配。
+///
+/// 上游把「向某个接收端写数据、连续 5 秒没有任何进展」当成死连接并直接关掉（1011 timeout）。
+/// 这对局域网合理，对「车机经公网访问家里的中继」过于激进：链路抖一下 5 秒，
+/// socket 就被掐断，代价是重连加屏幕冻结~一分钟。
+/// `OXP_WRITE_STALL_TIMEOUT_MS` 可放宽（部署值 20000）；未设置时保持上游的 5 秒。
+/// 计时器在写进展恢复的那一刻清零（见 `attempted`），所以放宽不会掩盖真正的死连接。
+pub(crate) fn stall_timeout_from(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(5))
+}
+
+fn write_stall_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| stall_timeout_from(std::env::var("OXP_WRITE_STALL_TIMEOUT_MS").ok().as_deref()))
 }
 
 /// Host-only observation, never accepted from receiver JSON. Peer reason text is not logged.

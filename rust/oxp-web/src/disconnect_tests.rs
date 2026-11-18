@@ -139,6 +139,18 @@ fn close_observations_survive_a_full_host_queue_and_never_trust_peer_json() {
 }
 
 #[test]
+fn write_stall_timeout_defaults_to_upstream_and_accepts_a_wider_window() {
+    // 上游口径：5 秒没有任何写进展就算死连接。
+    assert_eq!(disconnect::stall_timeout_from(None), Duration::from_secs(5));
+    assert_eq!(disconnect::stall_timeout_from(Some("")), Duration::from_secs(5));
+    assert_eq!(disconnect::stall_timeout_from(Some("abc")), Duration::from_secs(5));
+    assert_eq!(disconnect::stall_timeout_from(Some("0")), Duration::from_secs(5));
+    // 部署口径：车机经公网访问，放宽到 20 秒。
+    assert_eq!(disconnect::stall_timeout_from(Some("20000")), Duration::from_secs(20));
+    assert_eq!(disconnect::stall_timeout_from(Some(" 8000 ")), Duration::from_secs(8));
+}
+
+#[test]
 fn stalled_writer_timeout_tracks_byte_progress_without_an_idle_disconnect() {
     let now = Instant::now();
     let mut progress = WriteProgress::default();
