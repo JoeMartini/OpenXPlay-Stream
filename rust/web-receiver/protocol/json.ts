@@ -32,6 +32,8 @@ export interface Stats {
   renderLatencyP50Ms?: number; renderLatencyP95Ms?: number; eventLoopLagAvgMs?: number; eventLoopLagMaxMs?: number;
   longTaskCount?: number; longTaskTotalMs?: number; usedJSHeapSize?: number; renderDepth?: number;
   audioBufferedMs?: number | null; audioUnderruns?: number;
+  /** [local PoC patch] 抖动缓冲的裁剪次数/被丢样本数/交叉淡化次数。 */
+  audioTrims?: number; audioTrimmedFrames?: number; audioCrossfades?: number;
   session?: I64 | number; type: 'stats'; screen: number; decodeMs: number | null; decodeQueue: number; dropped: number; rendered: number;
   decodedLatencyMs: number | null; renderedLatencyMs: number | null; clockOffsetUs: I64 | null; rttUs: I64 | null;
 }
@@ -103,6 +105,8 @@ const diagnosticFields = [
   'renderSupersededFrames', 'renderLateFrames', 'renderResetFrames', 'renderInactiveFrames',
   'renderLatencyP50Ms', 'renderLatencyP95Ms', 'eventLoopLagAvgMs', 'eventLoopLagMaxMs',
   'longTaskCount', 'longTaskTotalMs', 'usedJSHeapSize', 'renderDepth',
+  // [local PoC patch — not upstream] 音频裁剪/交叉淡化计数（验证爆音是否由裁剪造成）
+  'audioTrims', 'audioTrimmedFrames', 'audioCrossfades',
 ];
 const boundedText: Validator = x => nonempty(x) && (x as string).length <= 128 && !/[\x00-\x1f\x7f]/.test(x as string);
 const areaShape = object({ type: literal('view-area'), x: int, y: int, width: x => int(x) && positive(x), height: x => int(x) && positive(x), canvasWidth: x => int(x) && positive(x), canvasHeight: x => int(x) && positive(x) });

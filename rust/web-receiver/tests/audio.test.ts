@@ -7,6 +7,33 @@ import { JitterBuffer, PcmFramer, Resampler } from '../shared/audio';
 import { audioCapabilities } from '../shared/capabilities';
 import { parseMessage } from '../protocol/json';
 import { readFileSync } from 'node:fs';
+it('crossfades a media trim instead of gating the gain to zero (no hard cut)', () => {
+  const rate = 8000, tone = (n: number, from = 0) => Float32Array.from({ length: n }, (_, i) => 0.5 * Math.sin(2 * Math.PI * 220 * (from + i) / rate));
+  const buffer = new JitterBuffer(rate, 1, 1400, 2);
+  const out: number[] = [];
+  const render = (n: number) => { const o = [new Float32Array(n)]; buffer.mix(o); out.push(...o[0]); };
+  buffer.push([tone(rate * 0.3)]);
+  render(rate * 0.1);
+  // 越过 target(250) + 200 + slack(400) 门限 ⇒ 触发裁剪
+  buffer.push([tone(rate * 1.0, 0.1)]);
+  expect(buffer.trims).toBeGreaterThan(0);
+  expect(buffer.crossfades).toBeGreaterThan(0);
+  expect(buffer.trimmedFrames).toBeGreaterThan(0);
+  render(rate * 0.05);
+  // 硬切会在相邻样本间产生接近 2A 的跳变；等功率交叉淡化把它压到正弦斜率量级。
+  let maxStep = 0;
+  for (let i = 1; i < out.length; i++) maxStep = Math.max(maxStep, Math.abs(out[i] - out[i - 1]));
+  expect(maxStep).toBeLessThan(0.25);
+});
+it('media keeps a deeper cushion so a whole batch is not trimmed away', () => {
+  const rate = 8000;
+  const buffer = new JitterBuffer(rate, 1, 1400);
+  buffer.push([new Float32Array(rate * 0.5)]);
+  expect(buffer.trims).toBe(0);                     // 门限 850ms 以内不裁
+  buffer.push([new Float32Array(rate * 0.6)]);      // 累计 1.1s ⇒ 超门限
+  expect(buffer.trims).toBeGreaterThan(0);
+  expect(buffer.bufferedMs).toBeLessThanOrEqual(851);   // 裁到门限（250+200+400）附近
+});
 it('waits for 80 ms, mixes channels, outputs silence on underrun and prebuffers again', () => {
   const buffer = new JitterBuffer(1000, 1);
   const render = (n: number) => { const out = [new Float32Array(n), new Float32Array(n)]; buffer.mix(out); return out; };

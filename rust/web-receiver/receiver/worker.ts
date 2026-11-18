@@ -54,7 +54,7 @@ function percentile(values: number[], fraction: number): number | undefined { re
 const pending = new Map<number, { submittedUs: bigint; relayUs: bigint }[]>();
 const pings = new Map<string, bigint>();
 let audioPort: MessagePort | null = null, micPort: MessagePort | null = null;
-let audioBufferedMs: number | null = null, audioUnderruns = 0;
+let audioBufferedMs: number | null = null, audioUnderruns = 0, audioTrims = 0, audioTrimmedFrames = 0, audioCrossfades = 0;
 interface AudioStream { format: AudioFormat; run: number; decoder?: AudioDecoderInstance }
 const audioStreams = new Map<number, AudioStream>();
 const endingAudio = new Set<AudioStream>();
@@ -103,7 +103,7 @@ function clearAudio(): void {
   for (const entry of [...audioStreams.values(), ...endingAudio]) {
     if (entry.decoder && entry.decoder.state !== 'closed') entry.decoder.close();
   }
-  audioStreams.clear(); endingAudio.clear(); audioDebug.clear(); audioBuffers = [];
+  audioStreams.clear(); endingAudio.clear(); audioDebug.clear(); audioBuffers = []; audioTrims = 0; audioTrimmedFrames = 0; audioCrossfades = 0;
   audioPort?.postMessage({ type: 'clear' }); audioBufferedMs = null; audioUnderruns = 0; stopMic();
   syncAudioActive();
 }
@@ -759,7 +759,8 @@ scope.onmessage = (event: MessageEvent<PageCommand>) => {
       })(); break;
     case 'audio-port':
       audioPort = message.port;
-      audioPort.onmessage = ({ data }) => { if (data.type === 'audio-stats') { audioBufferedMs = data.bufferedMs; audioUnderruns = data.underruns; audioBuffers = data.streams; } }; break;
+      audioPort.onmessage = ({ data }) => { if (data.type === 'audio-stats') { audioBufferedMs = data.bufferedMs; audioUnderruns = data.underruns; audioBuffers = data.streams;
+        audioTrims = data.trims ?? 0; audioTrimmedFrames = data.trimmedFrames ?? 0; audioCrossfades = data.crossfades ?? 0; } }; break;
     // [local PoC patch] 最新帧优先开关
     case 'audioFade':
       audioPort?.postMessage({ type: 'fade', ms: Number(message.ms) || 0 });
@@ -862,7 +863,7 @@ const statsTimer = setInterval(() => {
     decodeLatencyP50Ms: percentile(decodeSamples, 0.5), decodeLatencyP95Ms: percentile(decodeSamples, 0.95), decodeLatencyMaxMs: percentile(decodeSamples, 1),
     maxDecodeQueue, decoderErrors, decoderResets, renderedFps: (rendered - previousRendered) / seconds, droppedFrames: dropped + skipped - previousDropped,
     renderLatencyP50Ms: percentile(renderSamples, 0.5), renderLatencyP95Ms: percentile(renderSamples, 0.95), renderDepth: queueDepth,
-    audioBufferedMs, audioUnderruns, type: 'stats', screen: SCREEN, decodeMs, decodeQueue: decoder?.decodeQueueSize ?? 0,
+    audioBufferedMs, audioUnderruns, audioTrims, audioTrimmedFrames, audioCrossfades, type: 'stats', screen: SCREEN, decodeMs, decodeQueue: decoder?.decodeQueueSize ?? 0,
     dropped, rendered, decodedLatencyMs, renderedLatencyMs, clockOffsetUs: offsetUs?.toString() ?? null, rttUs: rttUs?.toString() ?? null };
   const audio = [...audioDebug.values()].map(({ stream, packets, maxArrivalGapMs, decoderOutputs, maxDecoderOutputGapMs }) =>
     ({ stream, packets, maxArrivalGapMs, decoderOutputs, maxDecoderOutputGapMs }));

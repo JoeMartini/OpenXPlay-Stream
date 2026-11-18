@@ -14,6 +14,10 @@ class Player extends AudioWorkletProcessor {
   private playing = new Set<number>();
   private ticks = 0;
   private underruns = 0;
+  // [local PoC patch — not upstream] 裁剪/交叉淡化计数（随 stats 上报，用来验证"爆音是不是裁剪造成的"）。
+  private trims = 0;
+  private trimmedFrames = 0;
+  private crossfades = 0;
   constructor() {
     super();
     this.port.onmessage = event => {
@@ -62,9 +66,15 @@ class Player extends AudioWorkletProcessor {
         underruns += stream.buffer.underruns;
         if (!stream.buffer.drained) bufferedMs = Math.max(bufferedMs ?? 0, stream.buffer.bufferedMs);
         stream.min = stream.max = stream.buffer.bufferedMs;
-        if (stream.buffer.drained) { this.underruns += stream.buffer.underruns; this.streams.delete(run); }
+        if (stream.buffer.drained) {
+          this.underruns += stream.buffer.underruns;
+          this.trims += stream.buffer.trims; this.trimmedFrames += stream.buffer.trimmedFrames; this.crossfades += stream.buffer.crossfades;
+          this.streams.delete(run);
+        }
       }
-      this.link?.postMessage({ type: 'audio-stats', bufferedMs, underruns, streams });
+      let trims = this.trims, trimmedFrames = this.trimmedFrames, crossfades = this.crossfades;
+      for (const stream of this.streams.values()) { trims += stream.buffer.trims; trimmedFrames += stream.buffer.trimmedFrames; crossfades += stream.buffer.crossfades; }
+      this.link?.postMessage({ type: 'audio-stats', bufferedMs, underruns, streams, trims, trimmedFrames, crossfades });
     }
     return true;
   }

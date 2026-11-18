@@ -255,6 +255,10 @@ pub fn validate(v: &Value, direction: Option<Direction>) -> Result<()> {
                         "rttUs",
                         "audioBufferedMs",
                         "audioUnderruns",
+                        // [local PoC patch — not upstream] 音频裁剪/交叉淡化计数：用来验证爆音是否由裁剪造成。
+                        "audioTrims",
+                        "audioTrimmedFrames",
+                        "audioCrossfades",
                     ]
                     .contains(&k.as_str())
                 })
@@ -274,7 +278,7 @@ pub fn validate(v: &Value, direction: Option<Direction>) -> Result<()> {
                     "clockOffsetUs",
                     "rttUs",
                 ],
-                &["audioBufferedMs", "audioUnderruns", "session"],
+                &["audioBufferedMs", "audioUnderruns", "audioTrims", "audioTrimmedFrames", "audioCrossfades", "session"],
             )?;
             for key in [
                 "wsBytesPerSecond",
@@ -320,6 +324,11 @@ pub fn validate(v: &Value, direction: Option<Direction>) -> Result<()> {
             }
             if let Some(a) = v.get("audioUnderruns") {
                 check(int(a, 9007199254740991))?;
+            }
+            for key in ["audioTrims", "audioTrimmedFrames", "audioCrossfades"] {
+                if let Some(a) = v.get(key) {
+                    check(int(a, 9007199254740991))?;
+                }
             }
         }
         "host-ui" | "session" | "video-format" | "audio-format" | "mic" | "keyframe"

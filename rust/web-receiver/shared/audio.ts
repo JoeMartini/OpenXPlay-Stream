@@ -88,9 +88,18 @@ export class JitterBuffer {
   private accepting = true;
   private elapsedMs = 0;
   private quietSinceMs = 0;
-  // [local PoC patch] 拼接/重开时做 2ms 淡入淡出，避免 PCM 断点处的"噼啪/爆破音"。
+  // 淡入淡出只用于"从静音开始播放"（流重建/欠载恢复），这才是它该用的地方。
   private fadeRemaining = 0;
   private readonly fadeFrames: number;
+  // [local PoC patch — not upstream] 丢掉一段缓冲时用等功率交叉淡化，而不是把增益压到 0。
+  // 旧实现（我 11-14 加的）在每次裁剪时 fadeRemaining = fadeFrames，等于反复把音频拉成
+  // 静音再拉起来：硬切没消失，反而变成周期性调幅 —— 听感就是持续的电流/爆破音。
+  private cross?: { oldHead: number; total: number; left: number };
+  private readonly xfadeFrames: number;
+  /** 诊断计数：裁剪次数、被丢掉的样本数、交叉淡化次数（随 stats 上报）。 */
+  trims = 0;
+  trimmedFrames = 0;
+  crossfades = 0;
   // Longest recent gap between arrivals on the playback clock (media only); shrinks with each quiet period.
   private pushedAtMs: number | null = null;
   private peakGapMs = 0;
@@ -106,6 +115,8 @@ export class JitterBuffer {
     this.capacity = Math.ceil(rate * (maxTargetMs > 300 ? (maxTargetMs + 1200) / 1000 : 0.5));
     this.planes = Array.from({ length: channels }, () => new Float32Array(this.capacity));
     this.fadeFrames = Math.max(0, Math.round(rate * fadeMs / 1000));
+    // 媒体流才做交叉淡化：语音通路（maxTargetMs <= 300）保持上游"直接丢最旧"的语义。
+    this.xfadeFrames = maxTargetMs > 300 ? Math.round(rate * 0.008) : 0;
   }
   get bufferedMs(): number { return this.frames / this.rate * 1000; }
   // Suppress terminal starvation while a decoder flush can still deliver its final samples.
@@ -114,9 +125,25 @@ export class JitterBuffer {
   get drained(): boolean { return !this.accepting && this.frames === 0; }
   private trim(): void {
     // A Wi-Fi batch lands on top of the target; trimming it at target + 200 ms discarded music every batch.
-    const excess = Math.max(0, this.frames - Math.floor(this.rate * (this.targetMs + 200 + this.gapCover(1)) / 1000));
-    if (excess > 0 && this.fadeFrames) this.fadeRemaining = this.fadeFrames;   // 丢掉的样本会造成硬切 → 淡入掩盖
-    this.head = (this.head + excess) % this.capacity; this.frames -= excess;
+    // [local PoC patch — not upstream] 媒体流的余量再放宽一档：整批到达（以及手机侧成批推送）
+    // 不该被当成"超时音频"裁掉，裁剪越少，出现不连续的次数就越少。
+    const slackMs = this.maxTargetMs > 300 ? Math.max(400, this.peakGapMs * 2) : 0;
+    const excess = Math.max(0, this.frames - Math.floor(this.rate * (this.targetMs + 200 + slackMs + this.gapCover(1)) / 1000));
+    if (excess > 0) this.drop(excess);
+  }
+  /**
+   * [local PoC patch — not upstream] 丢一段缓冲，但用等功率交叉淡化把断口掩过去：
+   * 旧位置最后 8ms 与新位置开头 8ms 按 cos/sin 权重叠加，能量连续、没有从 0 起的调幅。
+   */
+  private drop(count: number): void {
+    const n = Math.min(count, this.frames);
+    if (n <= 0) return;
+    const xfade = Math.min(n, this.xfadeFrames);
+    if (xfade > 1) { this.cross = { oldHead: this.head, total: xfade, left: xfade }; this.crossfades++; }
+    this.head = (this.head + n) % this.capacity;
+    this.frames -= n;
+    this.trims++;
+    this.trimmedFrames += n;
   }
   push(planes: Float32Array[]): void {
     if (!this.accepting) return;
@@ -127,8 +154,7 @@ export class JitterBuffer {
     this.pushedAtMs = this.elapsedMs;
     const count = Math.min(planes[0].length, this.capacity), start = planes[0].length - count;
     const excess = Math.max(0, this.frames + count - this.capacity);
-    if (excess > 0 && this.fadeFrames) this.fadeRemaining = this.fadeFrames;
-    this.head = (this.head + excess) % this.capacity; this.frames -= excess;
+    if (excess > 0) this.drop(excess);
     let tail = (this.head + this.frames) % this.capacity;
     for (let i = start; i < planes[0].length; i++) {
       for (let c = 0; c < this.channels; c++) this.planes[c][tail] = planes[c][i];
@@ -157,11 +183,23 @@ export class JitterBuffer {
         }
         return;
       }
-      const gain = this.fadeRemaining > 0 ? 1 - this.fadeRemaining / this.fadeFrames : 1;
-      for (let c = 0; c < output.length; c++) output[c][i] += this.planes[Math.min(c, this.channels - 1)][this.head] * gain;
+      const plane = (c: number) => this.planes[Math.min(c, this.channels - 1)];
+      if (this.cross) {
+        // 等功率交叉淡化：旧位置被丢掉的那 8ms 与新位置的开头叠加，能量连续 ⇒ 没有硬切、也没有从 0 起的调幅。
+        const k = this.cross.total - this.cross.left;
+        const t = (k + 0.5) / this.cross.total;
+        const wNew = Math.sin(t * Math.PI / 2), wOld = Math.cos(t * Math.PI / 2);
+        const old = (this.cross.oldHead + k) % this.capacity;
+        for (let c = 0; c < output.length; c++) output[c][i] += plane(c)[old] * wOld + plane(c)[this.head] * wNew;
+        if (--this.cross.left <= 0) this.cross = undefined;
+      } else {
+        // 只用于"从静音开始播放"（首次/重建/欠载恢复）。
+        const gain = this.fadeRemaining > 0 ? 1 - this.fadeRemaining / this.fadeFrames : 1;
+        for (let c = 0; c < output.length; c++) output[c][i] += plane(c)[this.head] * gain;
+        if (this.fadeRemaining > 0) this.fadeRemaining--;
+      }
       if (++this.head === this.capacity) this.head = 0;
       this.frames--;
-      if (this.fadeRemaining > 0) this.fadeRemaining--;
     }
   }
 }
