@@ -142,7 +142,11 @@ function audioFormat(stream: number, format: AudioFormat | null): void {
   syncAudioActive();
   // Media is buffered by the phone (CarPlay asks for up to 1 s); speech and calls stay low-latency.
   audioPort?.postMessage({ type: 'format', stream, run: entry.run, rate: format.sampleRate, channels: format.channels,
-    maxTargetMs: format.role === 'MEDIA' ? 1400 : 300 });   // [local PoC patch] 媒体缓冲上限 1.0→1.4s
+    maxTargetMs: format.role === 'MEDIA' ? 3600 : 300 });
+  // [local PoC patch — not upstream] 媒体缓冲上限 1.0s → 1.4s → 3.6s（容量 target+1.2s ≈ 4.8s）。
+  // 依据（2026-11-20 抖动实验室 logs/audio-jitter-lab-*.json）：链路 150±80ms 抖动时客户端就欠载，
+  // 420±220ms+1% 丢包时出现 23 次裁剪；而中继侧允许音频积压 3s（OXP_AUDIO_QUEUE_US）。
+  // 客户端的容量必须大于中继允许的积压，否则"链路一卡就断、一恢复就裁"。语音/通话保持 300ms 不变。
   if ((format.codec === 'AAC_LC' || format.codec === 'OPUS') && audioCodecs.AudioDecoder) {
     try {
       entry.decoder = new audioCodecs.AudioDecoder({

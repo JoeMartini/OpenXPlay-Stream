@@ -151,6 +151,9 @@ export class JitterBuffer {
     // Gaps beyond 2 s are pauses, not jitter.
     const gapMs = this.pushedAtMs === null ? 0 : this.elapsedMs - this.pushedAtMs;
     if (gapMs <= 2000) this.peakGapMs = Math.max(this.peakGapMs, gapMs);
+    // [local PoC patch — not upstream] 观测到更大的到达间隔就立刻抬高目标，而不是等一次欠载再补：
+    // 欠载本身已经是可听见的断口，提前跟上抖动才能不出声。
+    if (this.maxTargetMs > 300) this.targetMs = Math.min(this.maxTargetMs, Math.max(this.targetMs, this.peakGapMs * 1.3));
     this.pushedAtMs = this.elapsedMs;
     const count = Math.min(planes[0].length, this.capacity), start = planes[0].length - count;
     const excess = Math.max(0, this.frames + count - this.capacity);
@@ -168,7 +171,15 @@ export class JitterBuffer {
     this.elapsedMs += output[0].length / this.rate * 1000;
     if (!this.ended && this.elapsedMs - this.quietSinceMs >= 10000) {
       this.peakGapMs *= 0.75;
-      this.targetMs = Math.max(this.maxTargetMs > 300 ? 250 : 80, this.targetMs - (this.maxTargetMs > 300 ? 20 : 10), Math.min(this.maxTargetMs, this.gapCover(1.1)));
+      // [local PoC patch — not upstream] 媒体安静期按比例回退（25%/10s），否则一次地库把目标抬到 3.6s 之后
+      // 要几十分钟才降回来；语音保持上游每 10s 退 10ms。
+      const floorMs = this.maxTargetMs > 300 ? 250 : 80;
+      const backoff = this.maxTargetMs > 300 ? Math.max(20, Math.round((this.targetMs - floorMs) * 0.25)) : 10;
+      let nextTarget = Math.max(floorMs, this.targetMs - backoff, Math.min(this.maxTargetMs, this.gapCover(1.1)));
+      // [local PoC patch — not upstream] 目标不能退到实际缓冲之下：播放只能 1 倍速排空，
+      // 目标退得比排空快，就会把还在缓冲里的音频判成"超时"裁掉（抖动实验室里"恢复"阶段 15 次裁剪就是这么来的）。
+      if (this.maxTargetMs > 300) nextTarget = Math.max(floorMs, Math.min(nextTarget, Math.max(floorMs, this.bufferedMs)));
+      this.targetMs = Math.min(this.maxTargetMs, nextTarget);
       this.quietSinceMs = this.elapsedMs; this.trim();
     }
     if (!this.playing && (this.bufferedMs >= this.targetMs || (this.ended && this.frames > 0))) { this.playing = true; if (this.fadeFrames) this.fadeRemaining = this.fadeFrames; }
@@ -178,7 +189,9 @@ export class JitterBuffer {
         this.playing = false;
         if (!this.ended) {
           // Bursty Wi-Fi delivers in batches; cover the observed gap at once instead of creeping up.
-          this.underruns++; this.targetMs = Math.min(this.maxTargetMs, Math.max(this.targetMs + (this.maxTargetMs > 300 ? 100 : 20), this.gapCover(1.25)));
+          // [local PoC patch — not upstream] 媒体一次欠载涨 250ms（原来 100ms）：链路恶化是台阶式的，
+          // 一次抖动事件就该把缓冲抬到位，而不是连欠几次。
+          this.underruns++; this.targetMs = Math.min(this.maxTargetMs, Math.max(this.targetMs + (this.maxTargetMs > 300 ? 250 : 20), this.gapCover(1.25)));
           this.quietSinceMs = this.elapsedMs;
         }
         return;
