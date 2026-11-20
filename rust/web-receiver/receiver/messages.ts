@@ -51,6 +51,8 @@ export type WorkerNotice =
   { type: 'audio-active'; active: boolean } |
   { type: 'mic'; stream: number; request: import('../protocol/json').MicFormat | null; token: number } |
   { type: 'status'; text: string } |
+  // [local PoC patch — not upstream] worker 每秒一次的心跳，供主线程判"worker 是否还活着"
+  { type: 'worker-tick'; atMs: number; ready: boolean } |
   (import('../protocol/json').WelcomeDetails & { type: 'welcome'; plugins?: { host: string }; sourceUrl: string; token: string }) |
   { type: 'format'; format: VideoFormat | null } |
   // [local PoC patch — not upstream] frameGapsMs: 最近若干视频帧到达间隔（ms），诊断帧率节奏用

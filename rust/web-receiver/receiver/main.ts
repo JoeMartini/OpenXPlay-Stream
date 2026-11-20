@@ -640,6 +640,22 @@ function reportDisplay(): void {
 }
 // Screen, DPR and safe-area changes may leave the CSS canvas box unchanged.
 setInterval(reportDisplay, 100);
+// [local PoC patch — not upstream] 页面自愈：worker 每秒发 worker-tick，长时间收不到说明 worker 已死
+// （或主线程曾被彻底卡死）。用户看到的现象就是"保持一段时间后莫名其妙失去点击响应，刷新才恢复"，
+// 这里把他手动做的事做成自动的；5 分钟冷却避免重载风暴，页面不可见时不判。
+const WORKER_SILENCE_MS = 20000;      // worker 死了（连心跳都没了）
+const CONNECTION_SILENCE_MS = 30000;  // worker 活着，但连接长时间建立不起来（重连链自己断了）
+let lastWorkerTick = 0, lastReadyAt = 0, everReady = false, lastReloadAt = 0;
+setInterval(() => {
+  if (lastWorkerTick === 0 || document.visibilityState !== 'visible') return;
+  const now = performance.now();
+  const workerDead = now - lastWorkerTick > WORKER_SILENCE_MS;
+  const linkDead = everReady && now - lastReadyAt > CONNECTION_SILENCE_MS;
+  if (!workerDead && !linkDead) return;
+  if (now - lastReloadAt < 300000) { setState('error'); return; }
+  lastReloadAt = now;
+  location.reload();
+}, 1000);
 // [local PoC patch] 几何信标：启动后必打一次，之后每次几何变化再打
 setTimeout(reportRealGeometry, 3000);
 function position(event: PointerEvent, clamp: boolean) {
@@ -734,9 +750,16 @@ async function start(): Promise<void> {
     worker.postMessage({ type: 'cornerFill', percent: CORNER_FILL } satisfies PageCommand);
     worker.postMessage({ type: 'stallMs', ms: STALL_MS } satisfies PageCommand);
     worker.postMessage({ type: 'audioFade', ms: AUDIO_FADE_MS } satisfies PageCommand);
+    lastWorkerTick = performance.now();
     worker.onmessage = (event: MessageEvent<WorkerNotice>) => {
       const message = event.data;
       switch (message.type) {
+        case 'worker-tick': {
+          // 用主线程自己的时钟，避免 worker 与页面 time origin 不一致
+          lastWorkerTick = performance.now();
+          if (message.ready) { everReady = true; lastReadyAt = lastWorkerTick; }
+          break;
+        }
         case 'audio-support': supportResult?.(message.aac, !!message.opus); supportResult = null; break;
         case 'audio-active': audioActive = message.active; syncSound(); break;
         case 'mic': requestedMic = message; void microphone(message.request, message.token); break;

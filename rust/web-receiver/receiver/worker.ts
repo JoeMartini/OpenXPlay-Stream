@@ -14,6 +14,8 @@ import { emptyVideoHold, holdingVideo, sameVideoFormat, videoHold, type HoldEven
 import type { AudioDebug, AudioBufferDebug, PageCommand, WorkerNotice } from './messages';
 import { audioCodecs, aacConfig, type AudioDecoderInstance } from '../shared/audio-codecs';
 import { cornerCenters } from './corners';
+// [local PoC patch — not upstream] 半开连接判活
+import { isSocketStale } from './liveness';
 import type { Rgb } from './corners';
 import type { AudioFormat, MicFormat } from '../protocol/json';
 const scope = self as DedicatedWorkerGlobalScope;
@@ -27,6 +29,8 @@ let restartSession: string | null = null;
 let restartChangesFrameRate = true;
 let playing = false, fit: 'fit' | 'fill' = 'fit';
 let ready = false, active = false, retry = 0, reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+// [local PoC patch — not upstream] 半开连接看门狗状态（见 liveness.ts）
+let lastPongAt = 0, hasPong = false;
 let decoder: VideoDecoder | null = null, format: VideoFormat | null = null, config: VideoDecoderConfig | null = null;
 let generation = 0, waiting = true, sessionId: string | null = null, sequence = 0;
 /** [local PoC patch] 是否已经收到过任何视频帧：没收到过就谈不上"卡住"，不该去要关键帧。 */
@@ -575,6 +579,7 @@ function control(message: JsonMessage): void {
       const t1 = nowUs(); send({ type: 'pong', t0Us: message.t0Us, t1Us: t1.toString(), t2Us: nowUs().toString() }); break;
     }
     case 'pong': {
+      lastPongAt = performance.now(); hasPong = true;   // [local PoC patch] 活体证据
       const sent = pings.get(message.t0Us); if (sent === undefined) break;
       pings.delete(message.t0Us);
       const sample = clockSample(sent, BigInt(message.t1Us), BigInt(message.t2Us), nowUs());
@@ -701,6 +706,21 @@ function media(data: ArrayBuffer): void {
   held.push(item); pump();
 }
 let sentHelloToken = '';
+/**
+ * [local PoC patch — not upstream] 弃掉一条已经死掉的连接并立刻重连。
+ * 不依赖 onclose：半开连接上浏览器根本不会触发 onclose，这正是"失去点击响应只能靠刷新"的成因。
+ */
+function abandonStaleSocket(): void {
+  const stale = socket;
+  socket = null;
+  hasPong = false; lastPongAt = performance.now();   // 同一条连接只触发一次
+  try { stale?.close(4000, 'stale'); } catch { }
+  notice({ type: 'status', text: 'Connection stale; reconnecting…' });
+  notice({ type: 'retry', delayMs: 300, attempt: retry + 1 });
+  updateHold('interrupt');
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(connect, 300);
+}
 function connect(): void {
   if (stopped) return;
   sessionRendered = false; hostUiSupported = false;
@@ -710,7 +730,10 @@ function connect(): void {
   notice({ type: 'status', text: 'Connecting…' });
   const current = new WebSocket(url); socket = current; current.binaryType = 'arraybuffer';
   current.onopen = () => {
-    if (socket === current) { sentHelloToken = hello.token; send(hello); send({ type: 'pause', screen: SCREEN, paused: !visible }); }
+    if (socket === current) {
+      lastPongAt = performance.now(); hasPong = false;
+      sentHelloToken = hello.token; send(hello); send({ type: 'pause', screen: SCREEN, paused: !visible });
+    }
   };
   current.onmessage = event => {
     if (socket !== current) return;
@@ -851,6 +874,12 @@ function resetMetrics(): void {
 // [local PoC patch — not upstream] 每秒检查一次是否真的卡住，卡住才要关键帧（替代原来"一拥塞就要"）
 setInterval(requestIfStalled, 500);
 const statsTimer = setInterval(() => {
+  // [local PoC patch — not upstream] 心跳：不管 ready 与否都发，主线程据此判断 worker 是否还活着
+  notice({ type: 'worker-tick', atMs: performance.now(), ready });
+  // [local PoC patch — not upstream] 半开连接看门狗：反代/NAT 吞掉 FIN 时浏览器不会触发 onclose，
+  // 页面会一直显示最后一帧、点按全部落空。用 ping/pong 判活，判死就主动弃连接重连，不必等人刷新。
+  if (!stopped && socket && isSocketStale({ nowMs: performance.now(), lastPongMs: lastPongAt, hasPong,
+    open: socket.readyState === WebSocket.OPEN, ready, visible })) abandonStaleSocket();
   if (!ready) { resetMetrics(); return; }
   const t0 = nowUs();
   for (const [key, value] of pings) if (t0 - value > 10000000n) pings.delete(key);
