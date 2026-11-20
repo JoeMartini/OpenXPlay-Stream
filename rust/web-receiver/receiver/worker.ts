@@ -163,7 +163,9 @@ function audioFormat(stream: number, format: AudioFormat | null): void {
   syncAudioActive();
   // Media is buffered by the phone (CarPlay asks for up to 1 s); speech and calls stay low-latency.
   audioPort?.postMessage({ type: 'format', stream, run: entry.run, rate: format.sampleRate, channels: format.channels,
-    maxTargetMs: format.role === 'MEDIA' ? 3600 : 300 });
+    // 媒体上限必须 ≥ 中继允许的音频积压（部署端 OXP_AUDIO_QUEUE_US=4.5s），容量 = 上限 + 1.2s ≈ 5.7s。
+    // 上限只是天花板：目标值仍从 250ms 起、按实测到达间隔/欠载自适应抬升，好链路下不会有额外延迟。
+    maxTargetMs: format.role === 'MEDIA' ? 4500 : 300 });
   // [local PoC patch — not upstream] 媒体缓冲上限 1.0s → 1.4s → 3.6s（容量 target+1.2s ≈ 4.8s）。
   // 依据（2026-11-20 抖动实验室 logs/audio-jitter-lab-*.json）：链路 150±80ms 抖动时客户端就欠载，
   // 420±220ms+1% 丢包时出现 23 次裁剪；而中继侧允许音频积压 3s（OXP_AUDIO_QUEUE_US）。

@@ -123,12 +123,16 @@ export class JitterBuffer {
   beginEnd(): void { this.ended = true; }
   end(): void { this.ended = true; this.accepting = false; }
   get drained(): boolean { return !this.accepting && this.frames === 0; }
+  /** [local PoC patch] 裁剪门限（ms）：媒体流放宽到 target + 200 + max(400, 2×peakGap) + 抖动余量。 */
+  private trimThresholdMs(): number {
+    const slackMs = this.maxTargetMs > 300 ? Math.max(400, this.peakGapMs * 2) : 0;
+    return this.targetMs + 200 + slackMs + this.gapCover(1);
+  }
   private trim(): void {
     // A Wi-Fi batch lands on top of the target; trimming it at target + 200 ms discarded music every batch.
     // [local PoC patch — not upstream] 媒体流的余量再放宽一档：整批到达（以及手机侧成批推送）
     // 不该被当成"超时音频"裁掉，裁剪越少，出现不连续的次数就越少。
-    const slackMs = this.maxTargetMs > 300 ? Math.max(400, this.peakGapMs * 2) : 0;
-    const excess = Math.max(0, this.frames - Math.floor(this.rate * (this.targetMs + 200 + slackMs + this.gapCover(1)) / 1000));
+    const excess = Math.max(0, this.frames - Math.floor(this.rate * this.trimThresholdMs() / 1000));
     if (excess > 0) this.drop(excess);
   }
   /**
@@ -164,6 +168,12 @@ export class JitterBuffer {
       if (++tail === this.capacity) tail = 0;
     }
     this.frames += count;
+    // [local PoC patch — not upstream] 中继一次把 4.5 s 积压灌过来时，"到达间隔"很小、peakGap 学不到东西，
+    // target 还停在低位，整批就会被 trim() 当超时音频裁掉（实测恢复期 7 次）。
+    // 判据就是"缓冲已越过门限"本身：天花板以内先接住（抬 target），只有超过 maxTargetMs 才丢。
+    if (this.maxTargetMs > 300 && this.bufferedMs > this.trimThresholdMs()) {
+      this.targetMs = Math.min(this.maxTargetMs, Math.max(this.targetMs, this.bufferedMs));
+    }
     this.trim();
   }
   private gapCover(margin: number): number { return this.maxTargetMs > 300 ? this.peakGapMs * margin : 0; }

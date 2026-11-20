@@ -14,8 +14,8 @@ it('crossfades a media trim instead of gating the gain to zero (no hard cut)', (
   const render = (n: number) => { const o = [new Float32Array(n)]; buffer.mix(o); out.push(...o[0]); };
   buffer.push([tone(rate * 0.3)]);
   render(rate * 0.1);
-  // 越过 target(250) + 200 + slack(400) 门限 ⇒ 触发裁剪
-  buffer.push([tone(rate * 1.0, 0.1)]);
+  // 越过容量（maxTargetMs 1400 ⇒ 2.6s）才会丢最旧的一段 ⇒ 那里也必须交叉淡化，不能硬切
+  buffer.push([tone(rate * 3.0, 0.1)]);
   expect(buffer.trims).toBeGreaterThan(0);
   expect(buffer.crossfades).toBeGreaterThan(0);
   expect(buffer.trimmedFrames).toBeGreaterThan(0);
@@ -25,14 +25,25 @@ it('crossfades a media trim instead of gating the gain to zero (no hard cut)', (
   for (let i = 1; i < out.length; i++) maxStep = Math.max(maxStep, Math.abs(out[i] - out[i - 1]));
   expect(maxStep).toBeLessThan(0.25);
 });
-it('media keeps a deeper cushion so a whole batch is not trimmed away', () => {
+it('media adopts a burst inside the ceiling instead of trimming it away', () => {
   const rate = 8000;
-  const buffer = new JitterBuffer(rate, 1, 1400);
+  const buffer = new JitterBuffer(rate, 1, 4500);
   buffer.push([new Float32Array(rate * 0.5)]);
   expect(buffer.trims).toBe(0);                     // 门限 850ms 以内不裁
-  buffer.push([new Float32Array(rate * 0.6)]);      // 累计 1.1s ⇒ 超门限
+  // 中继一次灌来 4s 积压：到达间隔很小 ⇒ peakGap 学不到东西；判据是"缓冲已越过门限"本身。
+  buffer.push([new Float32Array(rate * 4.0)]);
+  expect(buffer.trims).toBe(0);                     // 天花板以内先接住，不丢
+  expect(buffer.targetMs).toBeGreaterThanOrEqual(4400);
+  expect(buffer.bufferedMs).toBeGreaterThan(4400);
+});
+it('media still drops the oldest audio once the ceiling is exceeded', () => {
+  const rate = 8000;
+  const buffer = new JitterBuffer(rate, 1, 4500);   // 容量 5.7s
+  buffer.push([new Float32Array(rate * 5.0)]);
+  expect(buffer.trims).toBe(0);
+  buffer.push([new Float32Array(rate * 2.0)]);      // 累计 7s ⇒ 必超容量
   expect(buffer.trims).toBeGreaterThan(0);
-  expect(buffer.bufferedMs).toBeLessThanOrEqual(851);   // 裁到门限（250+200+400）附近
+  expect(buffer.bufferedMs).toBeLessThanOrEqual(5700);
 });
 it('waits for 80 ms, mixes channels, outputs silence on underrun and prebuffers again', () => {
   const buffer = new JitterBuffer(1000, 1);
