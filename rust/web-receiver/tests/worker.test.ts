@@ -772,4 +772,31 @@ it('preserves decoded drop reasons across disconnected ticks and the next welcom
   expect(queued.close).toHaveBeenCalledOnce(); expect(stale.close).toHaveBeenCalledOnce();
   await vi.advanceTimersByTimeAsync(1000);
   expect(lastStats(next)).toMatchObject(zeroRenderDrops);
-});
+  });
+  it('opens a second connection for audio so video frames cannot block the sound', async () => {
+  // [local PoC patch — not upstream] 页面用 audioLink 打开音频独立连接：主连接只要视频，第二条只要音频。
+  command({ type: 'init', canvas: { width: 800, height: 480, getContext: () => null }, hello: vector('hello'),
+  url: 'ws://localhost/oxp/v0', queueDepth: 1, audioLink: true });
+  const main = Socket.instances.at(-1)!;
+  main.open();
+  expect(main.json()[0]).toMatchObject({ type: 'hello', media: 'video' });
+  const audio = Socket.instances.at(-1)!;
+  expect(audio).not.toBe(main);
+  audio.open();
+  // 音频连接不上报解码器/显示，避免污染中继的视频能力聚合
+  expect(audio.json()[0]).toMatchObject({ type: 'hello', media: 'audio', decoders: [], displays: [], maxTouchContacts: 0 });
+  await welcome(main);
+  const port = { postMessage: vi.fn(), onmessage: null };
+  command({ type: 'audio-port', port });
+  command({ type: 'hello', hello: { ...vector('hello'), audio: ['PCM_S16LE'], microphone: true } });
+  expect(main.json().at(-1)).toMatchObject({ type: 'hello', media: 'video', audio: ['PCM_S16LE'] });
+  expect(audio.json().at(-1)).toMatchObject({ type: 'hello', media: 'audio', audio: ['PCM_S16LE'] });
+  // 音频连接上的格式与音频包照常进播放器
+  audio.receive({ type: 'audio-format', stream: 2, format: { role: 'VOICE', codec: 'PCM_S16LE', sampleRate: 16000, channels: 1 } });
+  audio.receive(encodeBinary({ kind: BinaryKind.Audio, stream: 2, flags: 0, sequence: 0, ptsUs: 0n, senderClockUs: 0n }, new Uint8Array([0, 64, 0, 128])).buffer);
+  const value = port.postMessage.mock.calls.at(-1)![0];
+  expect(value.type).toBe('pcm'); expect(value.stream).toBe(2); expect(value.rate).toBe(16000);
+  // 主连接断开时音频连接一起收掉，不留孤儿连接
+  main.close();
+  expect(audio.readyState).toBe(3);
+  });

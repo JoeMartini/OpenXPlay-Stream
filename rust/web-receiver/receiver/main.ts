@@ -62,6 +62,9 @@ const STALL_MS = (() => { try { const n = Number(localStorage['oxp.stallMs']); r
 const CORNER_FILL = (() => { try { const n = Number(localStorage['oxp.cornerRadius']); return Number.isFinite(n) && n >= 0 && n <= 12 ? n : 4.2; } catch { return 4.2; } })();
 const TAP_KEY_SUPPRESS = (() => { try { const n = Number(localStorage['oxp.tapKeySuppress']); return Number.isFinite(n) && n >= 0 && n <= 10000 ? n : 1200; } catch { return 1200; } })();
 // 音频拼接处的淡入淡出（ms）：PCM 断点会造成"噼啪/爆破音"，2ms 淡入基本可消掉
+// [local PoC patch — not upstream] 音频走独立 WebSocket（与视频分开拥塞控制/重传），弱网不再被视频帧拖住。
+// ?alink=0 可临时关掉（现场 A/B 用），默认跟随 deployFlag。
+const AUDIO_LINK = deployFlag('oxp.audioLink', true) && new URLSearchParams(location.search).get('alink') !== '0';
 const AUDIO_FADE_MS = (() => { try { const n = Number(localStorage['oxp.audioFade']); return Number.isFinite(n) && n >= 0 && n <= 20 ? n : 2; } catch { return 2; } })();
 // [local PoC patch] 点击后全屏遮罩 + 转菊花，遮住转场卡顿（时长可调，默认 1500ms）
 const TAP_MASK = deployFlag('oxp.tapMask', true);
@@ -837,7 +840,7 @@ async function start(): Promise<void> {
     hello = { ...hello, decoders: hello.decoders.map(d => ({ ...d, hardware: hardware.get(d.codecString) ?? false })) };
     const offscreen = canvas.transferControlToOffscreen();
     const message: PageCommand = { type: 'init', canvas: offscreen, url: `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/oxp/v0`, hello,
-      queueDepth: renderQueueDepth(fragment.get('queue')) };
+      queueDepth: renderQueueDepth(fragment.get('queue')), audioLink: AUDIO_LINK };
     worker.postMessage(message, [offscreen]); initialized = true;
     post({ type: 'fit', fit: preferences.fit });
     post({ type: 'visibility', visible: !document.hidden });

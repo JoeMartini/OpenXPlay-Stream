@@ -97,8 +97,13 @@ pub fn validate(v: &Value, direction: Option<Direction>) -> Result<()> {
                     "audio",
                     "microphone",
                 ],
-                &["playback", "videoCodec"],
+                // [local PoC patch — not upstream] media: 这条连接要哪一路媒体
+                // （"video" | "audio"，缺省 both）。音频独立连接靠它把自己与视频连接分开。
+                &["playback", "videoCodec", "media"],
             )?;
+            if let Some(media) = v.get("media") {
+                check(matches!(media.as_str(), Some("video" | "audio" | "both")))?;
+            }
             check(
                 int(&v["version"], 0)
                     && string(&v["token"], false)

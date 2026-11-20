@@ -31,6 +31,27 @@ let playing = false, fit: 'fit' | 'fill' = 'fit';
 let ready = false, active = false, retry = 0, reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 // [local PoC patch — not upstream] 半开连接看门狗状态（见 liveness.ts）
 let lastPongAt = 0, hasPong = false;
+// [local PoC patch — not upstream] 音频独立连接。
+// 音频和视频共用一条 TCP 时，写一帧视频的时间里音频只能在队头等着（send_buffer 只把内核未发压在 16 KB，
+// 挡不住"整帧写完才轮到下一个消息"），弱网下这就成了可听见的断口。所以音频走第二条 WebSocket：
+// 独立拥塞控制、独立重传、互不阻塞。中继不认识 hello.media 时自动退回单连接（老行为）。
+let audioSocket: WebSocket | null = null;
+let audioTimer: ReturnType<typeof setTimeout> | undefined;
+let audioRetry = 0, audioHasPong = false, audioLastPongAt = 0, audioRoles = false;
+function mainHello(): Hello { return audioRoles ? { ...hello, media: 'video' } : hello; }
+function audioHello(): Hello {
+  // 音频连接不上报解码器/显示，避免污染中继的视频能力聚合（它只关心 audio 列表）。
+  return { ...hello, media: 'audio', decoders: [], displays: [], maxTouchContacts: 0, microphone: false };
+}
+function sendAudio(value: JsonMessage): void {
+  if (audioSocket?.readyState === WebSocket.OPEN) audioSocket.send(JSON.stringify(value));
+}
+function closeAudioSocket(reason: string): void {
+  const current = audioSocket;
+  audioSocket = null;
+  clearTimeout(audioTimer);
+  if (current) { try { current.close(1000, reason); } catch { } }
+}
 let decoder: VideoDecoder | null = null, format: VideoFormat | null = null, config: VideoDecoderConfig | null = null;
 let generation = 0, waiting = true, sessionId: string | null = null, sequence = 0;
 /** [local PoC patch] 是否已经收到过任何视频帧：没收到过就谈不上"卡住"，不该去要关键帧。 */
@@ -725,6 +746,51 @@ function abandonStaleSocket(): void {
   clearTimeout(reconnectTimer);
   reconnectTimer = setTimeout(connect, 300);
 }
+/** [local PoC patch — not upstream] 建立/重建音频专用连接。 */
+function connectAudio(): void {
+  if (stopped || !audioRoles || audioSocket) return;
+  const current = new WebSocket(url);
+  audioSocket = current;
+  current.binaryType = 'arraybuffer';
+  current.onopen = () => {
+    if (audioSocket !== current) return;
+    audioRetry = 0; audioHasPong = false; audioLastPongAt = performance.now();
+    current.send(JSON.stringify(audioHello()));
+  };
+  current.onmessage = event => {
+    if (audioSocket !== current) return;
+    // 音频连接的字节同样计入吞吐统计，否则 wsBytesPerSecond 只反映视频那条连接。
+    wsBytes += typeof event.data === 'string' ? new TextEncoder().encode(event.data).length : event.data.byteLength ?? 0;
+    try {
+      if (typeof event.data === 'string') {
+        const message = parseMessage(event.data, 'relay-to-client');
+        // 只处理音频需要的控制消息，其余（welcome/session/display…）一概忽略，
+        // 免得第二条连接扰动主连接的状态机。
+        if (message.type === 'audio-format') control(message);
+        else if (message.type === 'ping') current.send(JSON.stringify({ type: 'pong', t0Us: message.t0Us, t1Us: nowUs().toString(), t2Us: nowUs().toString() }));
+        else if (message.type === 'pong') { audioLastPongAt = performance.now(); audioHasPong = true; }
+      } else if (event.data instanceof ArrayBuffer) media(event.data);
+    } catch { }
+  };
+  current.onerror = () => { };
+  current.onclose = event => {
+    if (audioSocket !== current) return;
+    audioSocket = null;
+    clearAudio();
+    // 1008/4401：中继不接受 hello.media（老版本或策略拒绝）⇒ 退回单连接，音频回到主连接。
+    if (event?.code === 1002 || event?.code === 1008 || event?.code === 4401) {
+      if (event?.code === 4401) return;   // 配对问题走主连接处理，别在这里退化成单连接
+      audioRoles = false;
+      notice({ type: 'status', text: 'Audio link rejected; using one connection' });
+      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(hello));
+      return;
+    }
+    if (stopped || !audioRoles) return;
+    const delay = Math.min(30000, 500 * 2 ** Math.min(audioRetry++, 6)) * (0.8 + Math.random() * 0.4);
+    notice({ type: 'status', text: `Audio link lost; reconnecting…` });
+    audioTimer = setTimeout(connectAudio, delay);
+  };
+}
 function connect(): void {
   if (stopped) return;
   sessionRendered = false; hostUiSupported = false;
@@ -736,7 +802,8 @@ function connect(): void {
   current.onopen = () => {
     if (socket === current) {
       lastPongAt = performance.now(); hasPong = false;
-      sentHelloToken = hello.token; send(hello); send({ type: 'pause', screen: SCREEN, paused: !visible });
+      sentHelloToken = hello.token; send(mainHello()); send({ type: 'pause', screen: SCREEN, paused: !visible });
+      connectAudio();
     }
   };
   current.onmessage = event => {
@@ -753,10 +820,17 @@ function connect(): void {
     sessionRendered = false; hostUiSupported = false;
     ready = false; viewArea = undefined; displaySettingsSupported = false; viewAreaSupported = false; notice({ type: 'display-disconnected' }); active = false; updateHold('interrupt'); clearAudio(); clearDecoder('renderInactiveFrames');
     offsetUs = null; rttUs = null; pings.clear(); lastKeyRequest = -Infinity;
+    closeAudioSocket('main disconnected');
     // oxp-web reserves 4401 for pairing rejection. Generic 1008 policy closes retry, as on Kotlin.
     if (event?.code === 4401) {
       stopped = true; clearTimeout(holdTimer); hold = { ...hold, deadline: null, clearAt: null };
       notice({ type: 'rejected', token: sentHelloToken }); return;
+    }
+    // [local PoC patch] 老中继的 hello 校验不认 media 字段会用 1002 关闭：关掉独立音频后重连，
+    // 避免新页面撞上旧中继时整条连接都建立不起来。
+    if (audioRoles && event?.code === 1002) {
+      audioRoles = false;
+      notice({ type: 'status', text: 'Relay does not support a separate audio link; using one connection' });
     }
     notice({ type: 'status', text: 'Disconnected; reconnecting…' });
     if (!stopped) {
@@ -835,11 +909,16 @@ scope.onmessage = (event: MessageEvent<PageCommand>) => {
     case 'init':
       canvas = message.canvas; context = canvas.getContext('2d', { alpha: false });
       hello = message.hello; url = message.url;
+      // [local PoC patch] 音频独立连接由页面开关控制（默认按 deployFlag oxp.audioLink 打开）
+      audioRoles = message.audioLink === true;
       smart = new SmartDepth(message.queueDepth); queueDepth = smart.depth; setPlayback(playbackMode(hello.playback));
       connect(); break;
     case 'hello':
       restartChangesFrameRate = effectiveFrameRate(hello.displays[0]) !== effectiveFrameRate(message.hello.displays[0]);
-      hello = message.hello; setPlayback(playbackMode(hello.playback)); if (ready) send(hello); break;
+      hello = message.hello; setPlayback(playbackMode(hello.playback));
+      // [local PoC patch] 两条连接各自收到适合自己的 hello（音频连接不上报解码器/显示）
+      if (ready) { send(mainHello()); sendAudio(audioHello()); }
+      break;
     case 'restart': if (ready) { restartSession = restartChangesFrameRate ? sessionId ?? '0' : null; playing = false; send({ type: 'restart' }); } break;
     case 'fit': fit = message.fit; break;
     case 'pair': hello = { ...hello, token: message.token }; stopped = false; clearTimeout(reconnectTimer); connect(); break;
@@ -867,7 +946,7 @@ scope.onmessage = (event: MessageEvent<PageCommand>) => {
         lastKeyRequest = -Infinity;
         if (!config && format) void configureFormat(format); else { startDecoder(); keyframe(); }
       } break;
-    case 'stop': updateHold('end'); clearAudio(); stopped = true; touch([]); clearTimeout(reconnectTimer); clearInterval(statsTimer); clearDecoder('renderInactiveFrames'); socket?.close(); break;
+    case 'stop': updateHold('end'); clearAudio(); stopped = true; touch([]); clearTimeout(reconnectTimer); clearInterval(statsTimer); clearDecoder('renderInactiveFrames'); socket?.close(); closeAudioSocket('stop'); break;
   }
 };
 function resetMetrics(): void {
@@ -884,6 +963,17 @@ const statsTimer = setInterval(() => {
   // 页面会一直显示最后一帧、点按全部落空。用 ping/pong 判活，判死就主动弃连接重连，不必等人刷新。
   if (!stopped && socket && isSocketStale({ nowMs: performance.now(), lastPongMs: lastPongAt, hasPong,
     open: socket.readyState === WebSocket.OPEN, ready, visible })) abandonStaleSocket();
+  // [local PoC patch] 音频连接同样要判活：它半开时视频还在动，只有声音没了，最难自查。
+  const audioOpen = audioSocket?.readyState === WebSocket.OPEN;
+  if (audioOpen) sendAudio({ type: 'ping', t0Us: nowUs().toString() });
+  if (!stopped && audioOpen && isSocketStale({ nowMs: performance.now(), lastPongMs: audioLastPongAt, hasPong: audioHasPong,
+    open: true, ready, visible })) {
+    const stale = audioSocket; audioSocket = null;
+    try { stale?.close(4000, 'stale'); } catch { }
+    clearAudio();
+    notice({ type: 'status', text: 'Audio link stale; reconnecting…' });
+    audioTimer = setTimeout(connectAudio, 300);
+  }
   if (!ready) { resetMetrics(); return; }
   const t0 = nowUs();
   for (const [key, value] of pings) if (t0 - value > 10000000n) pings.delete(key);

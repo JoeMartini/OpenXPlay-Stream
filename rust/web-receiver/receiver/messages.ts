@@ -14,7 +14,9 @@ export type PageCommand =
   import('../protocol/json').DisplaySettings | import('../protocol/json').FullscreenExit |
   { type: 'receiver-info'; info: import('../protocol/json').ReceiverInfo } |
   { type: 'page-metrics'; metrics: Partial<Stats> } |
-  { type: 'init'; canvas: OffscreenCanvas; url: string; hello: Hello; queueDepth: 0 | 1 } |
+  { type: 'init'; canvas: OffscreenCanvas; url: string; hello: Hello; queueDepth?: number;
+    /** [local PoC patch — not upstream] 音频走独立连接（默认由页面按 deployFlag oxp.audioLink 下发）。 */
+    audioLink?: boolean } |
   { type: 'resize'; width: number; height: number } |
   { type: 'hello'; hello: Hello } |
   { type: 'touch'; contacts: TouchContact[] } |

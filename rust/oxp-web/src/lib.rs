@@ -143,8 +143,37 @@ type Polled = (
     Option<(oxp_core::QueuedFrame, u64)>,
     Option<(AudioPacket, u64)>,
 );
+/// [local PoC patch — not upstream] 客户端的媒体角色。
+///
+/// 音频与视频共用一条 TCP 时，写一帧视频会让音频在队头等着（`send_buffer` 只把内核未发压在 16 KB，
+/// 挡不住"整帧写完才轮到下一个消息"这件事）。要让音频真正不被视频拖住，客户端开两条连接：
+/// 一条只收视频、一条只收音频，各自独立拥塞控制与重传。缺省 Both 保持上游语义不变。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum MediaRole {
+    #[default]
+    Both,
+    Video,
+    Audio,
+}
+impl MediaRole {
+    fn wants_video(self) -> bool {
+        matches!(self, MediaRole::Both | MediaRole::Video)
+    }
+    fn wants_audio(self) -> bool {
+        matches!(self, MediaRole::Both | MediaRole::Audio)
+    }
+    fn parse(v: Option<&Value>) -> Self {
+        match v.and_then(Value::as_str) {
+            Some("video") => MediaRole::Video,
+            Some("audio") => MediaRole::Audio,
+            _ => MediaRole::Both,
+        }
+    }
+}
 struct Client {
     hello: Option<Value>,
+    /// 这条连接要哪一路媒体（见 MediaRole）。
+    media: MediaRole,
     receiver_info: Option<Value>,
     audio: AudioQueue,
     messages: VecDeque<Value>,
@@ -172,6 +201,7 @@ impl Client {
     fn new(queue_duration_us: i64) -> Self {
         Self {
             hello: None,
+            media: MediaRole::Both,
             receiver_info: None,
             audio: AudioQueue::default(),
             messages: VecDeque::new(),
@@ -659,6 +689,7 @@ impl ProjectionOutput for WebOutput {
         for c in s.clients.values_mut().filter(|c| {
             c.hello.is_some()
                 && !c.closing
+                && c.media.wants_video()
                 && !c.paused.contains(&frame.screen)
                 && c.supports_video(&format)
         }) {
@@ -686,7 +717,7 @@ impl ProjectionOutput for WebOutput {
         if let Some(f) = &format {
             s.audio_formats.insert(stream, f.clone());
         }
-        for c in s.clients.values_mut() {
+        for c in s.clients.values_mut().filter(|c| c.media.wants_audio()) {
             if let Some(f) = format.as_ref().filter(|f| c.supports(f.codec)) {
                 c.audio_format(json::audio(stream, Some(f)));
             } else if old.as_ref().is_some_and(|f| c.supports(f.codec)) {
@@ -705,7 +736,7 @@ impl ProjectionOutput for WebOutput {
         for c in s
             .clients
             .values_mut()
-            .filter(|c| !c.closing && c.supports(f.codec))
+            .filter(|c| !c.closing && c.media.wants_audio() && c.supports(f.codec))
         {
             c.audio.offer(p.clone(), &f);
         }
@@ -1337,6 +1368,8 @@ fn handle(
                 }
                 let c = s.clients.get_mut(id).ok_or("Client closed")?;
                 let first = c.hello.is_none();
+                // [local PoC patch] 记录这条连接的媒体角色（hello 的 media: "video" | "audio" | "both"）
+                c.media = MediaRole::parse(v.get("media"));
                 let mut hello = v;
                 hello.as_object_mut().unwrap().remove("token");
                 c.set_playback(hello["playback"].as_str(), config.queue_duration_us);
@@ -1585,12 +1618,25 @@ fn handle(
 fn report_caps(state: &Arc<Mutex<State>>) {
     let (host, caps) = {
         let s = state.lock().unwrap();
+        // [local PoC patch — not upstream] 音频专用连接不参与视频能力聚合（它没有解码器/显示信息），
+        // 视频专用连接也不参与音频能力聚合；没有独立音频连接时退回上游"全部客户端"语义。
         let clients: Vec<_> = s
             .clients
             .values()
-            .filter(|c| !c.closing)
+            .filter(|c| !c.closing && c.media.wants_video())
             .filter_map(|c| c.hello.as_ref())
             .collect();
+        let audio_clients: Vec<_> = s
+            .clients
+            .values()
+            .filter(|c| !c.closing && c.media.wants_audio())
+            .filter_map(|c| c.hello.as_ref())
+            .collect();
+        // [local PoC patch — not upstream] 只剩音频连接时（视频连接正在重连的那 ~1 秒）不要上报空能力：
+        // 空能力会让中继把视频档位当成 sink-unknown 重新挑一遍。宁可保留上一次的真实能力。
+        if clients.is_empty() && !audio_clients.is_empty() {
+            return;
+        }
         let mut caps = OutputCapabilities {
             prefers_h264: false,
             latency: LatencyClass::Interactive,
@@ -1691,6 +1737,9 @@ fn report_caps(state: &Arc<Mutex<State>>) {
                     .unwrap()
                     .iter()
                     .any(|d| d["screen"] == 0);
+        }
+        let audio_source: &[&Value] = if audio_clients.is_empty() { &clients } else { &audio_clients };
+        for h in audio_source {
             for a in h["audio"].as_array().unwrap() {
                 caps.audio.insert(match a.as_str().unwrap() {
                     "AAC_LC" => AudioCodec::AacLc,
@@ -1827,6 +1876,29 @@ mod display_tests;
 mod tests;
 #[cfg(test)]
 mod video_codec_tests;
+
+#[cfg(test)]
+mod media_role_tests {
+    use super::*;
+
+    #[test]
+    fn media_role_defaults_to_both_and_accepts_only_known_names() {
+        assert_eq!(MediaRole::parse(None), MediaRole::Both);
+        assert_eq!(MediaRole::parse(Some(&json!("both"))), MediaRole::Both);
+        assert_eq!(MediaRole::parse(Some(&json!("video"))), MediaRole::Video);
+        assert_eq!(MediaRole::parse(Some(&json!("audio"))), MediaRole::Audio);
+        // 未知/类型不对一律当作 both：老客户端不带这个字段，行为必须与上游一致。
+        assert_eq!(MediaRole::parse(Some(&json!("screen"))), MediaRole::Both);
+        assert_eq!(MediaRole::parse(Some(&json!(3))), MediaRole::Both);
+    }
+
+    #[test]
+    fn video_and_audio_roles_split_the_two_media_kinds() {
+        assert!(MediaRole::Both.wants_video() && MediaRole::Both.wants_audio());
+        assert!(MediaRole::Video.wants_video() && !MediaRole::Video.wants_audio());
+        assert!(!MediaRole::Audio.wants_video() && MediaRole::Audio.wants_audio());
+    }
+}
 
 #[cfg(test)]
 mod send_order_tests {

@@ -18,6 +18,8 @@ export interface DisplayInfo {
 export interface Hello {
   type: 'hello'; version: 0; token: string; decoders: { codecString: string; hardware: boolean }[];
   playback?: PlaybackMode; videoCodec?: VideoCodecPreference; displays: DisplayInfo[]; maxTouchContacts: number; audio: AudioCodec[]; microphone: boolean;
+  /** [local PoC patch — not upstream] 这条连接要哪一路媒体：音频走独立连接时用它把自己和视频连接分开。缺省 both。 */
+  media?: 'both' | 'video' | 'audio';
 }
 export interface VideoFormat { codec: 'H264' | 'H265'; codecString: string; config: string; width: number; height: number; fpsHint?: number }
 export interface AudioFormat { role: 'MEDIA' | 'ALERT' | 'VOICE' | 'TELEPHONY' | 'OTHER'; codec: AudioCodec; sampleRate: number; channels: number; config?: string }
