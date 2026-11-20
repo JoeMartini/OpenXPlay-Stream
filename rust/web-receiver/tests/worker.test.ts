@@ -773,7 +773,26 @@ it('preserves decoded drop reasons across disconnected ticks and the next welcom
   await vi.advanceTimersByTimeAsync(1000);
   expect(lastStats(next)).toMatchObject(zeroRenderDrops);
   });
-  it('opens a second connection for audio so video frames cannot block the sound', async () => {
+  it('does not abandon the link just because the page was hidden for a while', async () => {
+  // 实测：隐藏 6 分钟后回到前台，旧的 lastPong 已经几分钟前，两条连接在 15s 后一起被判死
+  // （20:22:30 与 20:29:59 各一次）。判活必须要求"可见之后重新收到过 pong"。
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  const socket = init({ fillRect: vi.fn(), drawImage: vi.fn() });
+  socket.open(); await welcome(socket);
+  await vi.advanceTimersByTimeAsync(1000);
+  const ping = socket.json().find((m: any) => m.type === 'ping') as any;
+  socket.receive({ type: 'pong', t0Us: ping.t0Us, t1Us: '0', t2Us: '0' });
+  command({ type: 'visibility', visible: false });
+  clock.mockReturnValue(360_000);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(socket.readyState).toBe(Socket.OPEN);      // 隐藏期间不判死
+  command({ type: 'visibility', visible: true });
+  clock.mockReturnValue(362_000);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(socket.readyState).toBe(Socket.OPEN);      // 恢复瞬间也不判死（要等新 pong）
+  clock.mockRestore();
+});
+it('opens a second connection for audio so video frames cannot block the sound', async () => {
   // [local PoC patch — not upstream] 页面用 audioLink 打开音频独立连接：主连接只要视频，第二条只要音频。
   command({ type: 'init', canvas: { width: 800, height: 480, getContext: () => null }, hello: vector('hello'),
   url: 'ws://localhost/oxp/v0', queueDepth: 1, audioLink: true });

@@ -139,6 +139,8 @@ let audioContext: AudioContext | null = null, player: AudioWorkletNode | null = 
 let audioActive = false;
 /** [local PoC patch] 声音诊断的一行文字，显示在状态栏上供远程自查。 */
 let audioDiag = '';
+/** [local PoC patch] 两条连接各自的活性摘要（主/音频 socket 静默毫秒 + 累计条数），写在设置→声音页底部。 */
+let linkDiag = '';
 function syncSound(): void {
   const prompt = soundPrompt(uiState === 'playing', preferences.sound, audioContext?.state, audioActive);
   soundHint.hidden = prompt !== 'pill';
@@ -374,7 +376,7 @@ function statistics(message: Extract<WorkerNotice, { type: 'stats' }>): void {
     const ctx = audioContext?.state ?? 'none';
     const streams = message.audio.length;
     const packets = message.audio.reduce((n, a) => n + a.packets, 0);
-    audioDiag = `声音诊断 ctx=${ctx} 流=${streams} 包=${packets} 开关=${preferences.sound ? '开' : '关'}`;
+    audioDiag = `声音诊断 ctx=${ctx} 流=${streams} 包=${packets} 开关=${preferences.sound ? '开' : '关'} · ${linkDiag}`;
     // 注意：不能写进状态卡的 subline —— 画面在播时那张卡是 hidden 的，写进去等于没写（
     // 之前就是这么写的，所以"从来没有见过那行字"）。要写到用户真会打开的地方：设置→声音 页。
     element('audio-diag').textContent = audioDiag;
@@ -761,6 +763,14 @@ async function start(): Promise<void> {
           // 用主线程自己的时钟，避免 worker 与页面 time origin 不一致
           lastWorkerTick = performance.now();
           if (message.ready) { everReady = true; lastReadyAt = lastWorkerTick; }
+          // [local PoC patch] 两条连接各自的活性证据（累计条数 + 静默毫秒）。
+          // 用于区分"链路真的停了"和"客户端不再处理消息"：视频停摆时若 mainSilentMs 涨而
+          // audioSilentMs 不涨，就是主 socket 的消息不再被处理，而不是网络断。
+          try {
+            linkDiag = `主socket ${message.mainSilentMs ?? -1}ms前/${message.mainMsgs ?? 0}条 音频socket ${message.audioSilentMs ?? -1}ms前/${message.audioMsgs ?? 0}条`;
+            (window as unknown as Record<string, unknown>).__oxpDiag = { ...message, at: Date.now() };
+            element('audio-diag').textContent = `${audioDiag} · ${linkDiag}`;
+          } catch { }
           break;
         }
         case 'audio-support': supportResult?.(message.aac, !!message.opus); supportResult = null; break;

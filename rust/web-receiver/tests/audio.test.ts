@@ -36,6 +36,18 @@ it('media adopts a burst inside the ceiling instead of trimming it away', () => 
   expect(buffer.targetMs).toBeGreaterThanOrEqual(4400);
   expect(buffer.bufferedMs).toBeGreaterThan(4400);
 });
+it('a trimmed media buffer stops being trimmed on every later push', () => {
+  // 实测病理：重连后一次涌入 5s，裁剪削平到门限后，每来一批 20ms 就再裁一刀，
+  // 5 秒内 176 次裁剪/丢 3.5s（听感=连续"断一下+丢一小段"）。滞回后只裁一次。
+  const rate = 8000;
+  const buffer = new JitterBuffer(rate, 1, 1400);   // 容量 2.6s
+  buffer.push([new Float32Array(rate * 1.0)]);
+  buffer.push([new Float32Array(rate * 2.5)]);      // 累计 3.5s > 容量 ⇒ 必须丢
+  const after = buffer.trims;
+  expect(after).toBeGreaterThan(0);
+  for (let i = 0; i < 20; i++) buffer.push([new Float32Array(rate * 0.02)]);   // 之后 20 批各 20ms
+  expect(buffer.trims).toBe(after);                 // 不再每批裁一刀
+});
 it('media still drops the oldest audio once the ceiling is exceeded', () => {
   const rate = 8000;
   const buffer = new JitterBuffer(rate, 1, 4500);   // 容量 5.7s

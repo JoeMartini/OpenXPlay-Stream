@@ -35,6 +35,8 @@ let lastPongAt = 0, hasPong = false;
 // 音频和视频共用一条 TCP 时，写一帧视频的时间里音频只能在队头等着（send_buffer 只把内核未发压在 16 KB，
 // 挡不住"整帧写完才轮到下一个消息"），弱网下这就成了可听见的断口。所以音频走第二条 WebSocket：
 // 独立拥塞控制、独立重传、互不阻塞。中继不认识 hello.media 时自动退回单连接（老行为）。
+// [local PoC patch] 每条连接"最后一次收到消息"的时刻与累计条数，用于区分"链路停了"和"客户端不再处理"。
+let mainMsgs = 0, audioMsgs = 0, mainLastMsgAt = 0, audioLastMsgAt = 0;
 let audioSocket: WebSocket | null = null;
 let audioTimer: ReturnType<typeof setTimeout> | undefined;
 let audioRetry = 0, audioHasPong = false, audioLastPongAt = 0, audioRoles = false;
@@ -761,6 +763,7 @@ function connectAudio(): void {
   };
   current.onmessage = event => {
     if (audioSocket !== current) return;
+    audioMsgs++; audioLastMsgAt = performance.now();
     // 音频连接的字节同样计入吞吐统计，否则 wsBytesPerSecond 只反映视频那条连接。
     wsBytes += typeof event.data === 'string' ? new TextEncoder().encode(event.data).length : event.data.byteLength ?? 0;
     try {
@@ -810,6 +813,7 @@ function connect(): void {
   };
   current.onmessage = event => {
     if (socket !== current) return;
+    mainMsgs++; mainLastMsgAt = performance.now();
     wsBytes += typeof event.data === 'string' ? new TextEncoder().encode(event.data).length : event.data.byteLength ?? 0;
     try {
       if (typeof event.data === 'string') control(parseMessage(event.data, 'relay-to-client'));
@@ -945,6 +949,11 @@ scope.onmessage = (event: MessageEvent<PageCommand>) => {
       send({ type: 'pause', screen: SCREEN, paused: !visible });
       touch([]); clearDecoder(visible ? 'renderResetFrames' : 'renderInactiveFrames');
       if (visible) {
+        // [local PoC patch] 判活基线重置：隐藏期间 ping/pong 会被浏览器节流，恢复可见时
+        // lastPongAt 可能是几分钟前 → 下一次检查就会把两条连接一起判死（实测 20:22:30、20:29:59 各一次）。
+        // 要求"可见之后重新收到过一次 pong"才有资格判死，宁可晚 15 秒发现真半开，也不误杀。
+        lastPongAt = performance.now(); hasPong = false;
+        audioLastPongAt = performance.now(); audioHasPong = false;
         lastKeyRequest = -Infinity;
         if (!config && format) void configureFormat(format); else { startDecoder(); keyframe(); }
       } break;
@@ -960,7 +969,10 @@ function resetMetrics(): void {
 setInterval(requestIfStalled, 500);
 const statsTimer = setInterval(() => {
   // [local PoC patch — not upstream] 心跳：不管 ready 与否都发，主线程据此判断 worker 是否还活着
-  notice({ type: 'worker-tick', atMs: performance.now(), ready });
+  notice({ type: 'worker-tick', atMs: performance.now(), ready,
+    mainMsgs, audioMsgs, mainSilentMs: mainLastMsgAt ? Math.round(performance.now() - mainLastMsgAt) : -1,
+    audioSilentMs: audioLastMsgAt ? Math.round(performance.now() - audioLastMsgAt) : -1 });
+  // 上面四个数就是"两条连接各自还在不在被处理"的直接量：视频停摆但音频在进时，这两个数会立刻分开。
   // [local PoC patch — not upstream] 半开连接看门狗：反代/NAT 吞掉 FIN 时浏览器不会触发 onclose，
   // 页面会一直显示最后一帧、点按全部落空。用 ping/pong 判活，判死就主动弃连接重连，不必等人刷新。
   if (!stopped && socket && isSocketStale({ nowMs: performance.now(), lastPongMs: lastPongAt, hasPong,

@@ -54,7 +54,9 @@ export type WorkerNotice =
   { type: 'mic'; stream: number; request: import('../protocol/json').MicFormat | null; token: number } |
   { type: 'status'; text: string } |
   // [local PoC patch — not upstream] worker 每秒一次的心跳，供主线程判"worker 是否还活着"
-  { type: 'worker-tick'; atMs: number; ready: boolean } |
+  { type: 'worker-tick'; atMs: number; ready: boolean;
+    /** [local PoC patch] 两条连接各自的心跳证据：累计条数 + 距最后一次收到消息的毫秒数（-1 = 从未收到）。 */
+    mainMsgs?: number; audioMsgs?: number; mainSilentMs?: number; audioSilentMs?: number } |
   (import('../protocol/json').WelcomeDetails & { type: 'welcome'; plugins?: { host: string }; sourceUrl: string; token: string }) |
   { type: 'format'; format: VideoFormat | null } |
   // [local PoC patch — not upstream] frameGapsMs: 最近若干视频帧到达间隔（ms），诊断帧率节奏用

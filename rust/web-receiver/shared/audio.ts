@@ -103,6 +103,8 @@ export class JitterBuffer {
   // Longest recent gap between arrivals on the playback clock (media only); shrinks with each quiet period.
   private pushedAtMs: number | null = null;
   private peakGapMs = 0;
+  /** [local PoC patch] 上次"接住积压"的时刻，用来在同一段卡顿里只接一次。 */
+  private adoptedAtMs = -Infinity;
   /**
    * [maxTargetMs] bounds the adaptive target. Speech keeps the low-latency 20 ms creep up to 300 ms; a
    * larger bound (buffered media) also covers the observed arrival gap at once.
@@ -130,9 +132,16 @@ export class JitterBuffer {
   }
   private trim(): void {
     // A Wi-Fi batch lands on top of the target; trimming it at target + 200 ms discarded music every batch.
-    // [local PoC patch — not upstream] 媒体流的余量再放宽一档：整批到达（以及手机侧成批推送）
-    // 不该被当成"超时音频"裁掉，裁剪越少，出现不连续的次数就越少。
-    const excess = Math.max(0, this.frames - Math.floor(this.rate * this.trimThresholdMs() / 1000));
+    // [local PoC patch — not upstream] 两条纪律：
+    // ①门限放宽（target + 200 + max(400, 2×peakGap) + 抖动余量），整批到达不再被当"超时音频"；
+    // ②裁的时候要**滞回**：一口气裁到 target + 100，而不是"削平到门限"。
+    //   削平到门限会让缓冲永远贴在门限上，于是之后每一次 push（20ms）都再超一点点、再裁一刀
+    //   —— 实测一次重连后 5 秒内出现 176 次裁剪/丢 3.5 s，听感就是连续的"断一下 + 丢一小段"。
+    const threshold = this.trimThresholdMs();
+    if (this.bufferedMs <= threshold) return;
+    const settleMs = this.maxTargetMs > 300 ? this.targetMs + 100 : threshold;
+    const keep = Math.floor(this.rate * Math.min(threshold, settleMs) / 1000);
+    const excess = Math.max(0, this.frames - keep);
     if (excess > 0) this.drop(excess);
   }
   /**
@@ -171,7 +180,11 @@ export class JitterBuffer {
     // [local PoC patch — not upstream] 中继一次把 4.5 s 积压灌过来时，"到达间隔"很小、peakGap 学不到东西，
     // target 还停在低位，整批就会被 trim() 当超时音频裁掉（实测恢复期 7 次）。
     // 判据就是"缓冲已越过门限"本身：天花板以内先接住（抬 target），只有超过 maxTargetMs 才丢。
-    if (this.maxTargetMs > 300 && this.bufferedMs > this.trimThresholdMs()) {
+    // 节流：同一段卡顿里只"接住"一次（5 秒内不重复）。否则每来一批就把目标抬到当前缓冲，
+    // 缓冲会永远顶在天花板上、之后每批都被裁 —— 那才是"削平"病理；接住的幅度本身不设限，
+    // 代价只是延迟（播客场景可接受），丢内容才是不可逆的。
+    if (this.maxTargetMs > 300 && this.bufferedMs > this.trimThresholdMs() && this.elapsedMs - this.adoptedAtMs >= 5000) {
+      this.adoptedAtMs = this.elapsedMs;
       this.targetMs = Math.min(this.maxTargetMs, Math.max(this.targetMs, this.bufferedMs));
     }
     this.trim();
