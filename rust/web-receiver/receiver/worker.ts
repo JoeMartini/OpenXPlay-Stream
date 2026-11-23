@@ -37,6 +37,8 @@ let lastPongAt = 0, hasPong = false;
 // 独立拥塞控制、独立重传、互不阻塞。中继不认识 hello.media 时自动退回单连接（老行为）。
 // [local PoC patch] 每条连接"最后一次收到消息"的时刻与累计条数，用于区分"链路停了"和"客户端不再处理"。
 let mainMsgs = 0, audioMsgs = 0, mainLastMsgAt = 0, audioLastMsgAt = 0;
+/** [local PoC patch] 主连接建立时刻：用来抓"socket 开着却永远收不到 welcome"这种死局。 */
+let openedAt = 0;
 let audioSocket: WebSocket | null = null;
 let audioTimer: ReturnType<typeof setTimeout> | undefined;
 let audioRetry = 0, audioHasPong = false, audioLastPongAt = 0, audioRoles = false;
@@ -807,6 +809,7 @@ function connect(): void {
   current.onopen = () => {
     if (socket === current) {
       lastPongAt = performance.now(); hasPong = false;
+      openedAt = performance.now();
       sentHelloToken = hello.token; send(mainHello()); send({ type: 'pause', screen: SCREEN, paused: !visible });
       connectAudio();
     }
@@ -977,6 +980,11 @@ const statsTimer = setInterval(() => {
   // 页面会一直显示最后一帧、点按全部落空。用 ping/pong 判活，判死就主动弃连接重连，不必等人刷新。
   if (!stopped && socket && isSocketStale({ nowMs: performance.now(), lastPongMs: lastPongAt, hasPong,
     open: socket.readyState === WebSocket.OPEN, ready, visible })) abandonStaleSocket();
+  // [local PoC patch] "开着却永远不 ready"：中继没会话时 WebSocket 能握上手（101）但永远不推 welcome，
+  // 于是页面一直显示"无法连接"，既不触发 onclose 也没有 pong（ping 只在 ready 后发）—— 死局。
+  // 实测 11-21 就这样卡了整晚，只能手动刷新。这里改成 30 秒收不到 welcome 就主动重连。
+  if (!stopped && socket && socket.readyState === WebSocket.OPEN && !ready && openedAt > 0
+    && performance.now() - openedAt > 30000) abandonStaleSocket();
   // [local PoC patch] 音频连接同样要判活：它半开时视频还在动，只有声音没了，最难自查。
   const audioOpen = audioSocket?.readyState === WebSocket.OPEN;
   if (audioOpen) sendAudio({ type: 'ping', t0Us: nowUs().toString() });
